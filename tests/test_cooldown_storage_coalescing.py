@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -265,3 +267,56 @@ async def test_unload_drains_a_cooldown_flush_already_in_progress(
         await asyncio.gather(flush, unload)
     assert pending
     assert await ReminderStore(disk_store.hass).async_load() == _data(2)
+
+
+@pytest.mark.parametrize("cancellations", [1, 2])
+async def test_cancellation_during_disk_io_cannot_detach_an_older_writer(
+    disk_store: ReminderStore,
+    monkeypatch: pytest.MonkeyPatch,
+    cancellations: int,
+) -> None:
+    monkeypatch.setattr(
+        "custom_components.reminders.manager.async_track_point_in_utc_time",
+        lambda *args: lambda: None,
+    )
+    manager = ReminderManager(disk_store.hass, disk_store, FakeDispatcher())
+    reminder = await manager.async_create(
+        user_id="u1", title="Original", due=datetime.now(UTC) + timedelta(days=1)
+    )
+    loop = asyncio.get_running_loop()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    write = disk_store._write_data
+
+    def blocked_write(data: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(started.set)
+        try:
+            if not release.wait(5):
+                raise TimeoutError("write blocked")
+            write(data)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(disk_store, "_write_data", blocked_write)
+    async with asyncio.timeout(7):
+        task = asyncio.create_task(
+            manager.async_update(reminder.id, title="In progress")
+        )
+        try:
+            await started.wait()
+            for _ in range(cancellations):
+                task.cancel()
+                await asyncio.sleep(0)
+            writer_still_owns_lock = disk_store._write_lock.locked()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await finished.wait()
+    durable = await ReminderStore(disk_store.hass).async_load()
+    assert durable["reminders"][reminder.id]["title"] == "In progress"
+    assert durable == manager._snapshot()
+    assert writer_still_owns_lock
+    assert task.cancelling() == cancellations
+    await manager.async_update(reminder.id, title="Final")
+    assert await ReminderStore(disk_store.hass).async_load() == manager._snapshot()

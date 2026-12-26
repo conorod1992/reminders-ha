@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -58,7 +59,23 @@ class DurableStore[T: Mapping[str, Any] | Sequence[Any]](Store[T]):
             self._manager.async_invalidate(self.key)
             if self._read_only:
                 raise HomeAssistantError("Reminders storage is read-only")
-            await self._async_write_data(data)
+            # Cancellation cannot stop a file replacement already submitted
+            # to HA's executor. Keep the lock until the worker has finished,
+            # even if the caller is cancelled more than once.
+            writer = asyncio.create_task(self._async_write_data(data))
+            interrupted = False
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    interrupted = True
+            writer.result()
+            if interrupted and (caller := asyncio.current_task()) is not None:
+                # The write succeeded. Let the owner commit its in-memory
+                # snapshot synchronously, then deliver the same cancellation
+                # at the next suspension without increasing its cancel count.
+                caller.uncancel()
+                caller.cancel()
 
 
 class ReminderStore(DurableStore[StoredData]):
