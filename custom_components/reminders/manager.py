@@ -1226,6 +1226,7 @@ class ReminderManager:
                     status=OccurrenceStatus.SCHEDULED,
                     due=new_due,
                     context_eligible_at=None,
+                    expires_at=None,
                     snoozed=True,
                     snoozed_at=dt_util.utcnow(),
                 )
@@ -1258,7 +1259,9 @@ class ReminderManager:
                     retry_delivery=False,
                 )
                 history = _replace_occurrence(history, occurrence)
-            updated = current.updated(
+            updated = _replace_trigger_duration_wait(
+                current, "deliver_when", None
+            ).updated(
                 due=new_due,
                 status=ReminderStatus.PENDING,
                 current_occurrence_id=occurrence.id,
@@ -1271,6 +1274,7 @@ class ReminderManager:
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
             self._reschedule(force=True)
+        self._cancel_trigger_duration_timers(reminder_id, "deliver_when")
         if updated.due is not None and updated.due <= dt_util.utcnow():
             await self._async_process_due(dt_util.utcnow())
         await self._trigger_registry.async_sync(self._reminders.values())
@@ -2153,6 +2157,10 @@ class ReminderManager:
             if (
                 self._unloaded
                 or current is None
+                or (
+                    role == "deliver_when"
+                    and current.status is not ReminderStatus.WAITING_FOR_CONTEXT
+                )
                 or (trigger := _trigger_for_duration_role(current, role)) is None
                 or not trigger.for_seconds
             ):
@@ -2220,6 +2228,10 @@ class ReminderManager:
                     if (
                         trigger is not None
                         and trigger.for_seconds
+                        and (
+                            wait.role != "deliver_when"
+                            or reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+                        )
                         and await async_trigger_permitted(
                             self._hass, reminder.user_id, trigger
                         )
@@ -2497,41 +2509,7 @@ class ReminderManager:
                     or now < occurrence.expires_at
                 ):
                     continue
-                expired = occurrence.updated(
-                    status=OccurrenceStatus.EXPIRED,
-                    completed_at=now,
-                    completion_reason="context_wait_expired",
-                )
-                history = _replace_occurrence(
-                    list(reminder.occurrence_history), expired
-                )
-                if reminder.recurrence is not None:
-                    updated = _advance_recurring_series(
-                        reminder,
-                        history,
-                        resolved_due=occurrence.scheduled_due,
-                        resolved_status=ReminderStatus.EXPIRED,
-                        now=now,
-                        after=max(now, occurrence.scheduled_due),
-                    ).updated(
-                        trigger_duration_waits=tuple(
-                            wait
-                            for wait in reminder.trigger_duration_waits
-                            if wait.role != "deliver_when"
-                        )
-                    )
-                else:
-                    updated = reminder.updated(
-                        status=ReminderStatus.EXPIRED,
-                        due=None,
-                        occurrence_history=tuple(history),
-                        trigger_duration_waits=tuple(
-                            wait
-                            for wait in reminder.trigger_duration_waits
-                            if wait.role != "deliver_when"
-                        ),
-                        updated_at=now,
-                    )
+                updated, expired = _expire_context(reminder, occurrence, now)
                 candidate[reminder.id] = updated
                 owners.add(reminder.user_id)
                 events.append((updated, expired))
@@ -2706,107 +2684,63 @@ class ReminderManager:
                 expired: list[tuple[Reminder, Occurrence]] = []
                 for reminder in eligible:
                     trigger = reminder.deliver_when
-                    if (
-                        trigger is None
-                        or _retrying_delivery(reminder)
-                        or (
-                            trigger.type not in {TriggerType.EVENT, TriggerType.NAMED}
-                            and not trigger.for_seconds
-                            and self._trigger_registry.condition_is_currently_matching(
-                                trigger
-                            )
+                    if trigger is None or _retrying_delivery(reminder):
+                        due.append(reminder)
+                        continue
+                    occurrence = _find_occurrence(
+                        reminder, reminder.current_occurrence_id
+                    )
+                    if occurrence is None:
+                        assert reminder.due is not None
+                        occurrence = _new_occurrence(
+                            reminder.due,
+                            scheduled_due=reminder.scheduled_due or reminder.due,
+                        )
+                        reminder = reminder.updated(
+                            current_occurrence_id=occurrence.id,
+                            occurrence_history=(
+                                *reminder.occurrence_history,
+                                occurrence,
+                            ),
+                        )
+                    deadline = _context_deadline(
+                        occurrence, reminder.expires_after_seconds
+                    )
+                    # A late callback (including startup) must check the window
+                    # before using the current state to release the occurrence.
+                    if deadline is not None and effective_now >= deadline:
+                        updated, finished = _expire_context(
+                            reminder,
+                            occurrence.updated(expires_at=deadline),
+                            effective_now,
+                        )
+                        candidate[reminder.id] = updated
+                        expired.append((updated, finished))
+                    elif (
+                        trigger.type not in {TriggerType.EVENT, TriggerType.NAMED}
+                        and not trigger.for_seconds
+                        and self._trigger_registry.condition_is_currently_matching(
+                            trigger
                         )
                     ):
                         due.append(reminder)
                     else:
-                        occurrence = _find_occurrence(
-                            reminder, reminder.current_occurrence_id
-                        )
-                        if occurrence is None:
-                            assert reminder.due is not None
-                            occurrence = _new_occurrence(
-                                reminder.due,
-                                scheduled_due=reminder.scheduled_due or reminder.due,
-                            )
-                            reminder = reminder.updated(
-                                current_occurrence_id=occurrence.id,
-                                occurrence_history=(
-                                    *reminder.occurrence_history,
-                                    occurrence,
-                                ),
-                            )
-                        expiry_base = occurrence.scheduled_due
-                        deadline = (
-                            expiry_base
-                            + timedelta(seconds=reminder.expires_after_seconds)
-                            if expiry_base is not None
-                            and reminder.expires_after_seconds is not None
-                            else None
-                        )
-                        if deadline is not None and effective_now >= deadline:
-                            expired.append((reminder, occurrence))
-                            continue
-                        waiting.append(reminder)
-                if due or waiting or missed or expired:
-                    for reminder, occurrence in expired:
-                        finished = occurrence.updated(
-                            status=OccurrenceStatus.EXPIRED,
-                            expires_at=(
-                                occurrence.scheduled_due
-                                + timedelta(seconds=reminder.expires_after_seconds or 0)
-                            ),
-                            completed_at=effective_now,
-                            completion_reason="context_wait_expired",
-                        )
-                        history = _replace_occurrence(
-                            list(reminder.occurrence_history), finished
-                        )
-                        if reminder.recurrence is not None:
-                            candidate[reminder.id] = _advance_recurring_series(
-                                reminder,
-                                history,
-                                resolved_due=occurrence.scheduled_due,
-                                resolved_status=ReminderStatus.EXPIRED,
-                                now=effective_now,
-                                after=max(effective_now, occurrence.scheduled_due),
-                            )
-                        else:
-                            candidate[reminder.id] = reminder.updated(
-                                status=ReminderStatus.EXPIRED,
-                                due=None,
-                                occurrence_history=tuple(history),
-                                updated_at=effective_now,
-                            )
-                    for reminder in waiting:
-                        assert reminder.due is not None
-                        occurrence = _find_occurrence(
-                            reminder, reminder.current_occurrence_id
-                        )
-                        history = list(reminder.occurrence_history)
-                        if occurrence is None:
-                            occurrence = _new_occurrence(
-                                reminder.due,
-                                scheduled_due=reminder.scheduled_due or reminder.due,
-                            )
-                            history.append(occurrence)
                         occurrence = occurrence.updated(
                             status=OccurrenceStatus.WAITING_FOR_CONTEXT,
                             context_eligible_at=effective_now,
-                            expires_at=(
-                                occurrence.scheduled_due
-                                + timedelta(seconds=reminder.expires_after_seconds)
-                                if reminder.expires_after_seconds is not None
-                                else None
-                            ),
+                            expires_at=deadline,
                         )
-                        history = _replace_occurrence(history, occurrence)
+                        history = _replace_occurrence(
+                            list(reminder.occurrence_history), occurrence
+                        )
                         candidate[reminder.id] = reminder.updated(
                             status=ReminderStatus.WAITING_FOR_CONTEXT,
-                            current_occurrence_id=occurrence.id,
                             occurrence_history=tuple(history),
                             snoozed_until=None,
                             updated_at=effective_now,
                         )
+                        waiting.append(reminder)
+                if due or waiting or missed or expired:
                     for reminder in due:
                         assert reminder.due is not None
                         occurrence = _find_occurrence(
@@ -2836,19 +2770,22 @@ class ReminderManager:
                 # Re-arm before waiting on a provider. Another callback can
                 # safely dispatch a newly due reminder while these are pending.
                 self._reschedule(force=True)
-            if waiting:
+            if waiting or missed or expired:
+                owners = {item.user_id for item in waiting}
+                for reminder, occurrence in (*missed, *expired):
+                    owners.add(reminder.user_id)
+                    self._fire_lifecycle_event(
+                        self._reminders.get(reminder.id, reminder),
+                        "skipped"
+                        if occurrence.status is OccurrenceStatus.SKIPPED
+                        else "expired",
+                        occurrence_id=occurrence.id,
+                    )
+                self._notify_changed(owners)
                 await self._trigger_registry.async_sync(self._reminders.values())
             await self._async_run_due_workers(
                 effective_now, due, repeats, snoozes, reserved
             )
-            for reminder, occurrence in (*missed, *expired):
-                self._fire_lifecycle_event(
-                    self._reminders.get(reminder.id, reminder),
-                    "skipped"
-                    if occurrence.status is OccurrenceStatus.SKIPPED
-                    else "expired",
-                    occurrence_id=occurrence.id,
-                )
         finally:
             async with self._lock:
                 self._queued_retries.difference_update(reserved)
@@ -3680,6 +3617,45 @@ def _apply_schedule_change(
     return history, True
 
 
+def _context_deadline(occurrence: Occurrence, window: int | None) -> datetime | None:
+    """Start the wait at the effective due time without moving the series anchor."""
+    if window is None:
+        return None
+    base = occurrence.due if occurrence.snoozed else occurrence.scheduled_due
+    return base + timedelta(seconds=window)
+
+
+def _expire_context(
+    reminder: Reminder, occurrence: Occurrence, now: datetime
+) -> tuple[Reminder, Occurrence]:
+    """Apply the same transition to a saved wait and a missed window."""
+    expired = occurrence.updated(
+        status=OccurrenceStatus.EXPIRED,
+        completed_at=now,
+        completion_reason="context_wait_expired",
+    )
+    history = _replace_occurrence(list(reminder.occurrence_history), expired)
+    if reminder.recurrence is not None:
+        updated = _advance_recurring_series(
+            reminder,
+            history,
+            resolved_due=occurrence.scheduled_due,
+            resolved_status=ReminderStatus.EXPIRED,
+            now=now,
+            after=max(now, occurrence.scheduled_due),
+        )
+    else:
+        updated = _replace_trigger_duration_wait(
+            reminder, "deliver_when", None
+        ).updated(
+            status=ReminderStatus.EXPIRED,
+            due=None,
+            occurrence_history=tuple(history),
+            updated_at=now,
+        )
+    return updated, expired
+
+
 def _apply_occurrence_edits(
     current: Reminder,
     changes: dict[str, Any],
@@ -3697,6 +3673,10 @@ def _apply_occurrence_edits(
                 or item.status is not OccurrenceStatus.WAITING_FOR_CONTEXT
             ):
                 continue
+            # Editing a gate cannot release a wait that has already expired.
+            # Keep its durable deadline for the normal expiry processor.
+            if item.expires_at is not None and item.expires_at <= now:
+                break
             if gate_changed:
                 history[index] = item.updated(
                     status=OccurrenceStatus.SCHEDULED,
@@ -3712,9 +3692,7 @@ def _apply_occurrence_edits(
             elif "expires_after_seconds" in changes:
                 window = changes["expires_after_seconds"]
                 history[index] = item.updated(
-                    expires_at=item.scheduled_due + timedelta(seconds=window)
-                    if window is not None
-                    else None
+                    expires_at=_context_deadline(item, window)
                 )
             break
     if "escalation" in changes:
@@ -4435,6 +4413,7 @@ def _advance_recurring_series(
     after: datetime,
 ) -> Reminder:
     """Advance one resolved series occurrence without changing its anchored rule."""
+    reminder = _replace_trigger_duration_wait(reminder, "deliver_when", None)
     if reminder.recurrence is None:
         raise ReminderValidationError("Reminder is not recurring")
     next_due = next_due_after(reminder.recurrence, after)

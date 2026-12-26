@@ -17,6 +17,7 @@ from .manager import (
     _advance_recurring_series,
     _automatic_completion_occurrence,
     _claim_occurrence,
+    _context_deadline,
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
@@ -340,12 +341,7 @@ class NativeReminderManager(ReminderManager):
                 history = [*reminder.occurrence_history, occurrence]
             else:
                 history = list(reminder.occurrence_history)
-            expiry = (
-                occurrence.scheduled_due
-                + timedelta(seconds=reminder.expires_after_seconds)
-                if reminder.expires_after_seconds is not None
-                else None
-            )
+            expiry = _context_deadline(occurrence, reminder.expires_after_seconds)
             waiting = occurrence.updated(
                 status=OccurrenceStatus.WAITING_FOR_CONTEXT,
                 context_eligible_at=now,

@@ -420,6 +420,8 @@ The due time becomes the earliest point at which the reminder can be delivered.
 
 If the condition is not yet suitable, the reminder waits rather than becoming overdue.
 
+With **Stop waiting after**, the delivery window closes at the specified deadline, even if Home Assistant was offline or the condition is removed at that time. Snoozing a waiting occurrence starts a fresh window at the snoozed time. Its original recurring schedule stays in place.
+
 ### Complete when
 
 Automatically resolve a reminder if Home Assistant detects that you already did the task.
