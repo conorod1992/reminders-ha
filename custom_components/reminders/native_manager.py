@@ -20,7 +20,7 @@ from .manager import (
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
-    _resolve_series_occurrence,
+    _resolve_automatic_occurrence,
     _retrying_delivery,
     _sanitise_trigger_context,
     _trigger_waiting_status,
@@ -669,27 +669,7 @@ class NativeReminderManager(ReminderManager):
                 trigger_context=_sanitise_trigger_context(context),
                 next_escalation_at=None,
             )
-            history = _replace_occurrence(list(current.occurrence_history), completed)
-            if current.recurrence is not None:
-                updated = _resolve_series_occurrence(current, history, completed, now)
-            elif (
-                current.activation_type is ActivationType.TRIGGER
-                and current.repeat_policy is not TriggerRepeatPolicy.ONCE
-            ):
-                updated = current.updated(
-                    status=_trigger_waiting_status(
-                        now, current.available_from, current.expires_at
-                    ),
-                    current_occurrence_id=None,
-                    occurrence_history=tuple(history),
-                    updated_at=now,
-                )
-            else:
-                updated = current.updated(
-                    status=ReminderStatus.COMPLETED,
-                    occurrence_history=tuple(history),
-                    updated_at=now,
-                )
+            updated = _resolve_automatic_occurrence(current, completed, now)
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)

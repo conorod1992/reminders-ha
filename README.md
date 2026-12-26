@@ -989,7 +989,9 @@ For recurring reminders, a failed occurrence is recorded and the series advances
 
 Repeated reminders track each attempt separately. Their next delay starts when the provider finishes, so a slow response cannot trigger an immediate second attempt. Wait for an active delivery to finish before transferring a reminder to another user.
 
-If a timer callback fails, Reminders schedules another check after five seconds. Consecutive failures increase that delay up to five minutes. A future reminder can still wake the scheduler sooner. Paused series must be resumed before snoozing their next scheduled occurrence. Snoozing an earlier delivery preserves the repeat attempts it has already used.
+If a timer callback fails, Reminders schedules another check after five seconds. Consecutive failures increase that delay up to five minutes. A future reminder can still wake the scheduler sooner.
+
+Resume a paused series before snoozing its next scheduled occurrence. Snoozing a delivery preserves the repeat attempts it has already used. Snoozing an older notification leaves any newer scheduled date in place.
 
 ### Isolated delivery and rule health
 

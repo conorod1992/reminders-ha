@@ -920,10 +920,19 @@ class ReminderManager:
                 and active.status is OccurrenceStatus.SCHEDULED
                 and active.due > now
             )
+            # A finite series keeps its last delivered row as the target of
+            # Dismiss and Done even though there is no later date to schedule.
+            preserve_final = active is not None and active.status in {
+                OccurrenceStatus.DELIVERED,
+                OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
+            }
+            last_due = current.last_occurrence_due
+            last_status = current.last_occurrence_status
             if (
                 active is not None
                 and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT
             ):
+                last_due, last_status = active.scheduled_due, ReminderStatus.CANCELLED
                 history = _replace_occurrence(
                     history,
                     active.updated(
@@ -937,6 +946,7 @@ class ReminderManager:
                 and active.status is OccurrenceStatus.SCHEDULED
                 and not preserve_scheduled
             ):
+                last_due, last_status = active.scheduled_due, ReminderStatus.SKIPPED
                 history = _replace_occurrence(
                     history,
                     active.updated(
@@ -947,7 +957,7 @@ class ReminderManager:
                 )
             preserved_scheduled_due = None
             preserved_occurrence_id = None
-            if preserve_scheduled:
+            if preserve_scheduled or preserve_final:
                 assert active is not None
                 preserved_scheduled_due = active.scheduled_due
                 preserved_occurrence_id = active.id
@@ -958,6 +968,8 @@ class ReminderManager:
                 due=None,
                 scheduled_due=preserved_scheduled_due,
                 current_occurrence_id=preserved_occurrence_id,
+                last_occurrence_due=last_due,
+                last_occurrence_status=last_status,
                 occurrence_history=tuple(history),
                 trigger_duration_waits=tuple(
                     wait
@@ -1020,8 +1032,23 @@ class ReminderManager:
                     now=now,
                     after=max(now, active.scheduled_due),
                 ).updated(paused=False, paused_at=None)
+            elif active is not None and active.status in {
+                OccurrenceStatus.DELIVERED,
+                OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
+            }:
+                updated = current.updated(
+                    paused=False,
+                    paused_at=None,
+                    status=_reminder_status(active.status),
+                    due=active.due,
+                    updated_at=now,
+                )
             else:
-                due = next_due_after(current.recurrence, now)
+                # Skip next and Done now can resolve a future date. Never
+                # regenerate that date when there was no later occurrence.
+                due = next_due_after(
+                    current.recurrence, max(now, current.last_occurrence_due or now)
+                )
                 if due is None:
                     updated = current.updated(
                         paused=False,
@@ -1173,6 +1200,10 @@ class ReminderManager:
                 raise ReminderValidationError("Reminder is currently being delivered")
             occurrence = _find_occurrence(current, current.current_occurrence_id)
             if occurrence is None:
+                if current.status is not ReminderStatus.PENDING:
+                    raise ReminderValidationError(
+                        "Reminder has no occurrence to snooze"
+                    )
                 if current.due is None:
                     raise ReminderValidationError("Timed reminder has no due time")
                 occurrence = _new_occurrence(
@@ -1213,7 +1244,11 @@ class ReminderManager:
                     scheduled_due=(
                         current.scheduled_due if current.recurrence else new_due
                     ),
-                ).updated(snoozed=True, snoozed_at=dt_util.utcnow())
+                ).updated(
+                    snoozed=True,
+                    snoozed_at=dt_util.utcnow(),
+                    escalation_attempt_count=occurrence.escalation_attempt_count,
+                )
                 history.append(occurrence)
             else:
                 occurrence = occurrence.updated(
@@ -1312,16 +1347,12 @@ class ReminderManager:
                 OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
             }:
                 return None
-            if (
-                current.status is ReminderStatus.DELIVERING
-                and target.id == current.current_occurrence_id
+            if target.id == current.current_occurrence_id and (
+                current.paused or current.status is ReminderStatus.DELIVERING
             ):
                 return None
             history = list(current.occurrence_history)
-            if (
-                current.recurrence is not None
-                and target.id != current.current_occurrence_id
-            ):
+            if target.id != current.current_occurrence_id:
                 retry = target.updated(
                     due=new_due,
                     status=OccurrenceStatus.SCHEDULED,
@@ -1361,22 +1392,13 @@ class ReminderManager:
                         next_escalation_at=None,
                     ),
                 )
-                active = _find_occurrence(current, current.current_occurrence_id)
-                if (
-                    active is not None
-                    and active.id != target.id
-                    and active.status
-                    in {
-                        OccurrenceStatus.SCHEDULED,
-                        OccurrenceStatus.WAITING_FOR_CONTEXT,
-                    }
-                ):
-                    history = _replace_occurrence(
-                        history, active.updated(status=OccurrenceStatus.CANCELLED)
-                    )
                 snoozed = _new_occurrence(
                     new_due, scheduled_due=target.scheduled_due
-                ).updated(snoozed=True, snoozed_at=now)
+                ).updated(
+                    snoozed=True,
+                    snoozed_at=now,
+                    escalation_attempt_count=target.escalation_attempt_count,
+                )
                 history.append(snoozed)
                 updated = current.updated(
                     due=new_due,
@@ -1905,27 +1927,7 @@ class ReminderManager:
                 trigger_context=_sanitise_trigger_context(context),
                 next_escalation_at=None,
             )
-            history = _replace_occurrence(list(current.occurrence_history), completed)
-            if current.recurrence is not None:
-                updated = _resolve_series_occurrence(current, history, completed, now)
-            elif (
-                current.activation_type is ActivationType.TRIGGER
-                and current.repeat_policy is not TriggerRepeatPolicy.ONCE
-            ):
-                updated = current.updated(
-                    status=_trigger_waiting_status(
-                        now, current.available_from, current.expires_at
-                    ),
-                    current_occurrence_id=None,
-                    occurrence_history=tuple(history),
-                    updated_at=now,
-                )
-            else:
-                updated = current.updated(
-                    status=ReminderStatus.COMPLETED,
-                    occurrence_history=tuple(history),
-                    updated_at=now,
-                )
+            updated = _resolve_automatic_occurrence(current, completed, now)
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
@@ -2855,21 +2857,14 @@ class ReminderManager:
     def _secondary_deadlines(self) -> Iterator[tuple[datetime, tuple[str, str], bool]]:
         """Yield unreserved repeat and historical snooze deadlines."""
         for reminder in self._reminders.values():
-            if reminder.paused or (
-                reminder.escalation is None and reminder.recurrence is None
-            ):
+            if reminder.paused:
                 continue
             for item in reminder.occurrence_history:
                 if item.next_escalation_at is not None and item.can_escalate(
                     reminder.escalation
                 ):
                     when, snoozed = item.next_escalation_at, False
-                elif (
-                    item.snoozed
-                    and item.status is OccurrenceStatus.SCHEDULED
-                    and reminder.recurrence is not None
-                    and item.id != reminder.current_occurrence_id
-                ):
+                elif _historical_snooze(reminder, item):
                     when, snoozed = item.due, True
                 else:
                     continue
@@ -2937,19 +2932,12 @@ class ReminderManager:
     ) -> None:
         """Claim one eligible retry without replacing the current series row."""
         reminder = self._reminders.get(reminder_id)
-        if (
-            self._unloaded
-            or reminder is None
-            or reminder.paused
-            or reminder.recurrence is None
-        ):
+        if self._unloaded or reminder is None or reminder.paused:
             return
         item = _find_occurrence(reminder, occurrence_id)
         if (
             item is None
-            or item.id == reminder.current_occurrence_id
-            or not item.snoozed
-            or item.status is not OccurrenceStatus.SCHEDULED
+            or not _historical_snooze(reminder, item)
             or item.due > effective_now
         ):
             return
@@ -3653,17 +3641,17 @@ def _apply_schedule_change(
             history = _replace_occurrence(
                 history, active.updated(status=OccurrenceStatus.CANCELLED)
             )
-        if current.paused:
-            changes.update(
-                due=None,
-                scheduled_due=None,
-                current_occurrence_id=None,
-                status=ReminderStatus.PAUSED,
-            )
-            return history, False
         occurrence = _new_occurrence(next_due)
         history.append(occurrence)
         changes["current_occurrence_number"] = occurrence_number(rule, next_due)
+        if current.paused:
+            changes.update(
+                due=None,
+                scheduled_due=next_due,
+                current_occurrence_id=occurrence.id,
+                status=ReminderStatus.PAUSED,
+            )
+            return history, False
     else:
         if current.recurrence is not None:
             raise ReminderValidationError(
@@ -3681,6 +3669,7 @@ def _apply_schedule_change(
                 retry_delivery=False,
                 snoozed=False,
                 snoozed_at=None,
+                escalation_attempt_count=0,
                 context_eligible_at=None,
                 expires_at=None,
             )
@@ -3997,8 +3986,22 @@ def _rebase_escalations(
     """Start a new budget on a policy change without erasing dispatch history."""
     deadline = now + timedelta(minutes=policy.initial_delay_minutes) if policy else None
     return [
-        item.updated(next_escalation_at=deadline, escalation_attempt_count=0)
+        item.updated(
+            next_escalation_at=deadline
+            if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            else None,
+            escalation_attempt_count=0,
+        )
         if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        or (
+            item.snoozed
+            and item.status
+            in {
+                OccurrenceStatus.SCHEDULED,
+                OccurrenceStatus.DELIVERING,
+                OccurrenceStatus.WAITING_FOR_CONTEXT,
+            }
+        )
         else item
         for item in history
     ]
@@ -4268,6 +4271,46 @@ def _retrying_delivery(reminder: Reminder) -> bool:
     return active is not None and active.retry_delivery
 
 
+def _historical_snooze(reminder: Reminder, item: Occurrence) -> bool:
+    """A snooze of an older notification cannot displace a newer schedule."""
+    return (
+        item.snoozed
+        and item.status is OccurrenceStatus.SCHEDULED
+        and item.id != reminder.current_occurrence_id
+        and (reminder.recurrence is not None or item.redelivery_count > 0)
+    )
+
+
+def _resolve_automatic_occurrence(
+    current: Reminder, completed: Occurrence, now: datetime
+) -> Reminder:
+    """Finish the selected occurrence without cancelling a newer schedule."""
+    history = _replace_occurrence(list(current.occurrence_history), completed)
+    if completed.id != current.current_occurrence_id:
+        return current.updated(occurrence_history=tuple(history), updated_at=now)
+    if current.recurrence is not None:
+        return _resolve_series_occurrence(current, history, completed, now)
+    if (
+        current.activation_type is ActivationType.TRIGGER
+        and current.repeat_policy is not TriggerRepeatPolicy.ONCE
+    ):
+        return current.updated(
+            status=_trigger_waiting_status(
+                now, current.available_from, current.expires_at
+            ),
+            current_occurrence_id=None,
+            due=None,
+            snoozed_until=None,
+            occurrence_history=tuple(history),
+            updated_at=now,
+        )
+    return current.updated(
+        status=ReminderStatus.COMPLETED,
+        occurrence_history=tuple(history),
+        updated_at=now,
+    )
+
+
 def _automatic_completion_occurrence(reminder: Reminder) -> Occurrence | None:
     """Prefer the earliest active retry, then older awaiting work, then current."""
     snoozed_retry_statuses = {
@@ -4349,6 +4392,15 @@ def _resolve_series_occurrence(
     status = _reminder_status(resolved.status)
     if resolved.id != reminder.current_occurrence_id:
         return reminder.updated(occurrence_history=tuple(history), updated_at=now)
+    if reminder.paused:
+        return reminder.updated(
+            occurrence_history=tuple(history),
+            last_occurrence_status=status,
+            last_occurrence_due=resolved.scheduled_due,
+            current_occurrence_id=None,
+            scheduled_due=None,
+            updated_at=now,
+        )
     if reminder.status in {
         ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
         ReminderStatus.DELIVERED,
