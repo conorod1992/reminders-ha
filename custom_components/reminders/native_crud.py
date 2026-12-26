@@ -37,7 +37,11 @@ from .models import (
     WhileAwaitingAcknowledgement,
 )
 from .native_automation import async_validate_native_triggers
-from .native_manager import NativeReminderManager, _validate_native_rule_resources
+from .native_manager import (
+    NativeReminderManager,
+    _native_summary,
+    _validate_native_rule_resources,
+)
 
 _UNSET = object()
 
@@ -277,6 +281,10 @@ async def async_update_native_triggered(
             "immediate_evaluated": True,
             "fire_if_already_matching": False,
         }
+        if current.activation_type is ActivationType.TIME:
+            updates.update(
+                delivery_triggers=(), deliver_when=None, deliver_when_summary=None
+            )
         if rearm:
             updates.update(
                 status=_trigger_waiting_status(now, available, expiry),
@@ -286,7 +294,7 @@ async def async_update_native_triggered(
                 trigger_duration_waits=tuple(
                     wait
                     for wait in current.trigger_duration_waits
-                    if wait.role != "activation"
+                    if wait.role not in {"activation", "deliver_when"}
                 ),
             )
         if title is not None:
@@ -329,18 +337,10 @@ async def async_update_native_triggered(
         await manager._async_persist_state(candidate, manager._users)
         manager._reschedule(force=True)
     manager._cancel_trigger_duration_timers(reminder_id, "activation")
+    manager._cancel_trigger_duration_timers(reminder_id, "deliver_when")
+    if completion_triggers is not None:
+        manager._cancel_trigger_duration_timers(reminder_id, "complete_when")
     await manager._trigger_registry.async_sync(manager._reminders.values())
     await manager._native_runtime.async_sync(manager._reminders.values())
     manager._notify_changed({current.user_id, updated.user_id})
     return await manager.async_get(reminder_id)
-
-
-def _native_summary(triggers: list[dict[str, Any]]) -> str:
-    if len(triggers) == 1:
-        item = triggers[0]
-        alias = item.get("alias")
-        if isinstance(alias, str) and alias.strip():
-            return alias.strip()[:160]
-        trigger_type = item.get("trigger") or item.get("platform") or "trigger"
-        return f"Home Assistant {trigger_type} trigger"
-    return f"Any of {len(triggers)} Home Assistant triggers"

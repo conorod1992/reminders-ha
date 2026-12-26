@@ -15,11 +15,9 @@ from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from ..models import (
-    ActivationType,
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
-    TriggerRepeatPolicy,
 )
 from .models import (
     TriggerDefinition,
@@ -398,44 +396,10 @@ class TriggerRegistry:
             entry.unsubscribe()
 
 
-def _has_pending_trigger_delivery(reminder: Reminder) -> bool:
-    """Return whether a claimed/snoozed trigger occurrence still needs delivery."""
-    if reminder.due is None or reminder.current_occurrence_id is None:
-        return False
-    return any(
-        occurrence.id == reminder.current_occurrence_id
-        and occurrence.status is OccurrenceStatus.SCHEDULED
-        for occurrence in reminder.occurrence_history
-    )
-
-
-def _should_listen(reminder: Reminder) -> bool:
-    """Return whether the legacy activation trigger remains armed."""
-    return (
-        reminder.activation_type is ActivationType.TRIGGER
-        and reminder.trigger is not None
-        and not _has_pending_trigger_delivery(reminder)
-        and not (
-            reminder.repeat_policy is TriggerRepeatPolicy.ONCE
-            and reminder.last_triggered_at is not None
-        )
-        and reminder.status
-        not in {
-            ReminderStatus.EXPIRED,
-            ReminderStatus.COMPLETED,
-            ReminderStatus.CANCELLED,
-            ReminderStatus.DELIVERED,
-            ReminderStatus.ACKNOWLEDGED,
-            ReminderStatus.FAILED,
-            ReminderStatus.DELIVERING,
-        }
-    )
-
-
 def _subscriptions(reminder: Reminder) -> list[tuple[str, TriggerDefinition]]:
     """Build role-tagged subscriptions while preserving legacy activation IDs."""
     result: list[tuple[str, TriggerDefinition]] = []
-    if _should_listen(reminder) and reminder.trigger is not None:
+    if reminder.trigger is not None and reminder.activation_armed:
         result.append((reminder.id, reminder.trigger))
     if (
         reminder.deliver_when is not None

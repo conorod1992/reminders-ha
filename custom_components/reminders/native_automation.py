@@ -16,11 +16,9 @@ from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.typing import ConfigType
 
 from .models import (
-    ActivationType,
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
-    TriggerRepeatPolicy,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -404,7 +402,7 @@ async def async_validate_native_conditions(
 def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any], ...]]:
     """Use identical role eligibility for listener reconciliation and diagnostics."""
     roles = {}
-    if _native_activation_armed(reminder):
+    if reminder.activation_triggers and reminder.activation_armed:
         roles["activation"] = reminder.activation_triggers
     if (
         reminder.delivery_triggers
@@ -414,27 +412,6 @@ def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any],
     if reminder.completion_triggers and _native_completion_armed(reminder):
         roles["completion"] = reminder.completion_triggers
     return roles
-
-
-def _native_activation_armed(reminder: Reminder) -> bool:
-    return (
-        reminder.activation_type is ActivationType.TRIGGER
-        and bool(reminder.activation_triggers)
-        and not (
-            reminder.repeat_policy is TriggerRepeatPolicy.ONCE
-            and reminder.last_triggered_at is not None
-        )
-        and reminder.status
-        not in {
-            ReminderStatus.EXPIRED,
-            ReminderStatus.COMPLETED,
-            ReminderStatus.CANCELLED,
-            ReminderStatus.DELIVERED,
-            ReminderStatus.ACKNOWLEDGED,
-            ReminderStatus.FAILED,
-            ReminderStatus.DELIVERING,
-        }
-    )
 
 
 def _native_completion_armed(reminder: Reminder) -> bool:

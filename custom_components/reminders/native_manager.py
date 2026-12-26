@@ -18,6 +18,7 @@ from .manager import (
     _automatic_completion_occurrence,
     _claim_occurrence,
     _context_deadline,
+    _expire_trigger,
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
@@ -235,7 +236,24 @@ class NativeReminderManager(ReminderManager):
                 current.activation_type is ActivationType.TRIGGER
                 and activation != current.activation_triggers
             ):
+                active = _find_occurrence(current, current.current_occurrence_id)
+                if active is not None and active.status is OccurrenceStatus.SCHEDULED:
+                    cancelled = active.updated(
+                        status=OccurrenceStatus.CANCELLED,
+                        completed_at=now,
+                        completion_reason="trigger_configuration_changed",
+                    )
+                    updated = updated.updated(
+                        occurrence_history=tuple(
+                            _replace_occurrence(
+                                list(current.occurrence_history), cancelled
+                            )
+                        )
+                    )
                 updated = updated.updated(
+                    trigger_summary=_native_summary(activation)
+                    if current.trigger is None
+                    else current.trigger_summary,
                     status=_trigger_waiting_status(
                         now, current.available_from, current.expires_at
                     ),
@@ -277,6 +295,7 @@ class NativeReminderManager(ReminderManager):
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
             self._reschedule(force=True)
+        await self._trigger_registry.async_sync(self._reminders.values())
         await self._native_runtime.async_sync(self._reminders.values())
         if release_wait:
             await self._async_process_due(dt_util.utcnow())
@@ -480,36 +499,21 @@ class NativeReminderManager(ReminderManager):
             if (
                 self._unloaded
                 or current is None
-                or current.activation_type is not ActivationType.TRIGGER
+                or not current.activation_armed
                 or not current.activation_triggers
             ):
                 return "inactive"
             owner = current.user_id
             if current.expires_at is not None and now >= current.expires_at:
-                updated = current.updated(status=ReminderStatus.EXPIRED, updated_at=now)
+                updated = _expire_trigger(current, now)
                 candidate = dict(self._reminders)
                 candidate[reminder_id] = updated
                 await self._async_persist_state(candidate, self._users)
                 self._reschedule(force=True)
                 outcome = "inactive"
             elif (
-                (current.available_from is not None and now < current.available_from)
-                or (current.snoozed_until is not None and now < current.snoozed_until)
-                or current.status
-                in {
-                    ReminderStatus.DELIVERING,
-                    ReminderStatus.EXPIRED,
-                    ReminderStatus.COMPLETED,
-                    ReminderStatus.CANCELLED,
-                    ReminderStatus.DELIVERED,
-                    ReminderStatus.ACKNOWLEDGED,
-                    ReminderStatus.FAILED,
-                }
-                or (
-                    current.repeat_policy is TriggerRepeatPolicy.ONCE
-                    and current.last_triggered_at is not None
-                )
-            ):
+                current.available_from is not None and now < current.available_from
+            ) or (current.snoozed_until is not None and now < current.snoozed_until):
                 outcome = "inactive"
             elif (
                 current.last_triggered_at is not None
@@ -683,6 +687,17 @@ class NativeReminderManager(ReminderManager):
             self._native_runtime.async_sync(tuple(self._reminders.values())),
             "reminders native trigger sync",
         )
+
+
+def _native_summary(triggers: Sequence[dict[str, Any]]) -> str:
+    if len(triggers) == 1:
+        item = triggers[0]
+        alias = item.get("alias")
+        if isinstance(alias, str) and alias.strip():
+            return alias.strip()[:160]
+        trigger_type = item.get("trigger") or item.get("platform") or "trigger"
+        return f"Home Assistant {trigger_type} trigger"
+    return f"Any of {len(triggers)} Home Assistant triggers"
 
 
 def _native_trigger_context(run_variables: dict[str, Any]) -> dict[str, Any]:

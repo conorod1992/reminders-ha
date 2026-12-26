@@ -568,6 +568,43 @@ class Reminder:
         """Return an updated immutable reminder."""
         return replace(self, **changes)
 
+    @property
+    def pending_trigger_delivery(self) -> bool:
+        """A committed snooze or restart retry owns the next delivery."""
+        return (
+            self.activation_type is ActivationType.TRIGGER
+            and self.current_occurrence_id is not None
+            and self.due is not None
+            and any(
+                item.id == self.current_occurrence_id
+                and item.status is OccurrenceStatus.SCHEDULED
+                for item in self.occurrence_history
+            )
+        )
+
+    @property
+    def activation_armed(self) -> bool:
+        """Use the same eligibility for listeners and already queued events."""
+        return (
+            self.activation_type is ActivationType.TRIGGER
+            and not self.pending_trigger_delivery
+            and not (
+                self.repeat_policy is TriggerRepeatPolicy.ONCE
+                and self.last_triggered_at is not None
+            )
+            and self.status
+            not in {
+                ReminderStatus.EXPIRED,
+                ReminderStatus.COMPLETED,
+                ReminderStatus.CANCELLED,
+                ReminderStatus.DELIVERED,
+                ReminderStatus.ACKNOWLEDGED,
+                ReminderStatus.FAILED,
+                ReminderStatus.DELIVERING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+            }
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize reminder."""
         return {
