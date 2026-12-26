@@ -120,7 +120,7 @@ async def test_escalation_edit_preserves_resolved_occurrence_history(
     assert preserved.escalation_attempt_count == 1
     assert preserved.escalation_history == (recorded,)
     assert rebased.escalation_attempt_count == 0
-    assert rebased.escalation_history == ()
+    assert rebased.escalation_history == (recorded,)
     assert rebased.next_escalation_at is not None
 
 

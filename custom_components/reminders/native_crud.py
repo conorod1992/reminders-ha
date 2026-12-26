@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from .manager import (
     _coerce_escalation,
     _find_occurrence,
     _normalize_optional_time,
+    _rebase_escalations,
     _replace_occurrence,
     _rotate_notification_action_tokens,
     _trigger_waiting_status,
@@ -28,7 +29,6 @@ from .models import (
     ActivationType,
     DeliveryPolicy,
     EscalationPolicy,
-    Occurrence,
     OccurrenceStatus,
     QuietHoursPolicy,
     Reminder,
@@ -252,26 +252,7 @@ async def async_update_native_triggered(
                 ),
             )
         if next_escalation != current.escalation:
-            rewritten: list[Occurrence] = []
-            for item in history:
-                if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT:
-                    rewritten.append(
-                        item.updated(
-                            next_escalation_at=(
-                                now
-                                + timedelta(
-                                    minutes=next_escalation.initial_delay_minutes
-                                )
-                                if next_escalation is not None
-                                else None
-                            ),
-                            escalation_attempt_count=0,
-                            escalation_history=(),
-                        )
-                    )
-                else:
-                    rewritten.append(item)
-            history = rewritten
+            history = _rebase_escalations(history, next_escalation, now)
         if user_id is not None and user_id != current.user_id:
             history = _rotate_notification_action_tokens(history)
         updates: dict[str, Any] = {

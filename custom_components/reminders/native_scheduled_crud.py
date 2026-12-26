@@ -13,6 +13,7 @@ from .manager import (
     _find_occurrence,
     _new_occurrence,
     _normalize_due,
+    _rebase_escalations,
     _replace_occurrence,
     _rotate_notification_action_tokens,
     _validate_expiry_window,
@@ -25,7 +26,6 @@ from .manager import (
 from .models import (
     ActivationType,
     MissedOccurrencePolicy,
-    Occurrence,
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
@@ -119,6 +119,9 @@ async def async_update_native_scheduled(
         _validate_policy(changes.get("delivery_policy"))
         if "escalation" in changes:
             changes["escalation"] = _coerce_escalation(changes["escalation"])
+        for field in ("escalation", "recurrence"):
+            if field in changes and changes[field] == getattr(current, field):
+                changes.pop(field)
         if "missed_occurrence_policy" in changes:
             changes["missed_occurrence_policy"] = MissedOccurrencePolicy(
                 changes["missed_occurrence_policy"]
@@ -146,7 +149,16 @@ async def async_update_native_scheduled(
         # Normalizing the active occurrence to scheduled lets the new rule set be
         # evaluated cleanly after the single commit, including when all rules are
         # removed from an already-due reminder.
-        if active is not None and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT:
+        gate_changed = (
+            tuple(delivery_triggers) != current.delivery_triggers
+            or tuple(delivery_conditions) != current.delivery_conditions
+            or current.deliver_when is not None
+        )
+        if (
+            active is not None
+            and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT
+            and (gate_changed or "due" in changes or "recurrence" in changes)
+        ):
             time_rearmed = True
             active = active.updated(
                 status=OccurrenceStatus.SCHEDULED,
@@ -221,24 +233,7 @@ async def async_update_native_scheduled(
             )
 
         if "escalation" in changes:
-            policy = changes["escalation"]
-            rewritten: list[Occurrence] = []
-            for item in history:
-                if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT:
-                    rewritten.append(
-                        item.updated(
-                            next_escalation_at=(
-                                now + timedelta(minutes=policy.initial_delay_minutes)
-                                if policy is not None
-                                else None
-                            ),
-                            escalation_attempt_count=0,
-                            escalation_history=(),
-                        )
-                    )
-                else:
-                    rewritten.append(item)
-            history = rewritten
+            history = _rebase_escalations(history, changes["escalation"], now)
 
         if (
             "expires_after_seconds" in changes

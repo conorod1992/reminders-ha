@@ -69,6 +69,11 @@ test("create, find and delete a disposable reminder through the real UI", async 
   await expect(dialog).not.toBeVisible();
   await panel.getByRole("tab", { name: "All reminders" }).click();
   await panel.locator('input[type="search"]').fill(title);
+  // The card is already visible before the debounced search runs. Exercise
+  // the filtered result, whose render replaces the earlier action menu.
+  await expect.poll(() => panel.evaluate(
+    (element) => element._loading ? null : element._query,
+  )).toBe(title);
   const card = panel.locator(".card", { hasText: title });
   await expect(card).toBeVisible();
   await card.locator("summary[aria-label='More actions']").click();
@@ -147,4 +152,105 @@ test("renaming a classic reminder preserves its delivery condition", async ({pag
   } finally {
     await panel.evaluate(async (element,id) => element._hass.callWS({type:"reminders/delete",reminder_id:id}),reminder.id);
   }
+});
+
+const callReminder = (panel, op, args = {}) => panel.evaluate(
+  (element, msg) => element._hass.callWS(msg), { type: "reminders/" + op, ...args },
+);
+
+async function rename(panel, original) {
+  await panel.evaluate((element, record) => element._openReminderForm(record), original);
+  const dialog = panel.locator("dialog");
+  await dialog.locator('[name="title"]').fill(original.title + " renamed");
+  await dialog.locator('button[type="submit"]').click();
+  await expect(dialog).not.toBeVisible();
+  const saved = (await callReminder(panel, "get", { reminder_id: original.id })).reminder;
+  expect(saved.title).toBe(original.title + " renamed");
+  expect(saved.current_occurrence_id).toBe(original.current_occurrence_id);
+  expect(saved.due).toBe(original.due);
+  expect(saved.status).toBe(original.status);
+  return saved;
+}
+
+test.describe("edits preserve unrelated reminder state", () => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1", "Requires disposable test mutations");
+
+  test("a rename keeps a completed occurrence complete", async ({ page }) => {
+    const panel = await openReminders(page);
+    const due = new Date(Date.now() - 180000);
+    due.setUTCSeconds(54, 0);
+    const { reminder } = await callReminder(panel, "create", {
+      title: "Completed example", due: due.toISOString(), allow_manual_completion: true,
+      delivery_mode: "custom", channels: ["persistent_notification"],
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await callReminder(panel, "complete", target);
+      const before = (await callReminder(panel, "get", target)).reminder;
+      expect(before.status).toBe("completed");
+      const saved = await rename(panel, before);
+      expect(saved.occurrence_history).toEqual(before.occurrence_history);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
+  test("a rename keeps the skip on a count-limited series", async ({ page }) => {
+    const panel = await openReminders(page);
+    const date = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+    const { reminder } = await callReminder(panel, "create_recurring", {
+      title: "Limited series", first_reminder: date + "T09:00:42", frequency: "daily",
+      interval: 1, timezone: "Europe/Dublin", occurrence_count: 3,
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await callReminder(panel, "skip_next", target);
+      const before = (await callReminder(panel, "get", target)).reminder;
+      expect(before.due).not.toBe(reminder.due);
+      const saved = await rename(panel, before);
+      expect(saved.recurrence).toEqual(before.recurrence);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
+  test("a missing recipient in the administrator list cannot cause a transfer", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create", {
+      title: "Owner missing from the list", due: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      // Simulate the cached list before a new account arrived. No HA accounts are changed.
+      await panel.evaluate((element) => { element._users = [{ id: "different", name: "Another user" }]; });
+      const saved = await rename(panel, reminder);
+      expect(saved.user_id).toBe(reminder.user_id);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+});
+
+test("relative shortcut refreshes the summary and sends the later instance of a repeated hour", async ({ page }) => {
+  const panel = await openReminders(page);
+  await page.clock.setFixedTime(new Date("2026-10-25T00:55:00Z"));
+  const result = await panel.evaluate(async (element) => {
+    // Keep this clock-controlled check entirely local to the form.
+    element._hass = { ...element._hass, config: { ...element._hass.config, time_zone: "Europe/Dublin" } };
+    const due = [];
+    element._call = async (_op, payload) => { due.push(payload.due); };
+    element._load = async () => {};
+    const dialog = element.shadowRoot.querySelector("dialog");
+    for (const manual of [false, true]) {
+      element._openReminderForm();
+      const form = dialog.querySelector("form");
+      form.elements.title.value = "Repeated hour";
+      form.querySelector('[data-quick="10m"]').click();
+      if (manual) {
+        form.elements.time.value = "02:15";
+        form.elements.time.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      due.push(form.querySelector(".behavior-summary").textContent);
+      await element._saveReminder(dialog, form, null);
+    }
+    return due;
+  });
+  expect(result[0]).toContain("01:05");
+  expect(result[1]).toBe("2026-10-25T01:05:00.000Z");
+  expect(result[2]).toContain("02:15");
+  expect(result[3]).toBe("2026-10-25T02:15:00");
 });

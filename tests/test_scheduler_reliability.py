@@ -16,6 +16,9 @@ from custom_components.reminders.models import (
     OccurrenceStatus,
     ReminderStatus,
 )
+from custom_components.reminders.native_scheduled_crud import (
+    async_update_native_scheduled,
+)
 from custom_components.reminders.recurrence import RecurrenceFrequency, RecurrenceRule
 from custom_components.reminders.storage import deserialize_storage, serialize_storage
 from tests.conftest import FakeDispatcher, FakeStore
@@ -322,3 +325,77 @@ async def test_rescheduling_and_removing_a_gate_reuses_new_due(env):
     assert occurrence.expires_at is None
     await env.tick(DAY)
     assert len(env.dispatcher.calls) == 1
+
+
+async def edit(manager, reminder_id, native, **changes):
+    if native:
+        return await async_update_native_scheduled(
+            manager,
+            reminder_id,
+            delivery_triggers=[],
+            delivery_conditions=[],
+            completion_triggers=[],
+            **changes,
+        )
+    return await manager.async_update(reminder_id, **changes)
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_identical_recurrence_preserves_skipped_date(env, native):
+    manager = env.manager
+    reminder = await manager.async_create_recurring(
+        user_id="u1", title="Task", recurrence=daily(3)
+    )
+    skipped = await manager.async_skip_next(reminder.id)
+    assert skipped.due == START + DAY + MIN
+    updated = await edit(
+        manager, reminder.id, native, title="Task renamed", recurrence=daily(3)
+    )
+    assert updated.title == "Task renamed"
+    assert updated.occurrence_history == skipped.occurrence_history
+    assert updated.current_occurrence_id == skipped.current_occurrence_id
+    assert updated.due == manager.scheduled_for == skipped.due
+    await env.tick(MIN)
+    assert not env.dispatcher.calls
+    await env.tick(DAY + MIN)
+    assert len(env.dispatcher.calls) == 1
+
+
+@pytest.mark.parametrize("native", [True, False])
+async def test_unchanged_policy_does_not_restart_exhausted_escalation(env, native):
+    manager = env.manager
+    item = await manager.async_create(
+        user_id="u1",
+        title="Example",
+        due=START + MIN,
+        escalation=EscalationPolicy(1, 5, 1),
+        acknowledgement_policy=REQUIRED,
+    )
+    await env.tick(MIN)
+    await env.tick(2 * MIN)
+    assert len(env.dispatcher.calls) == 2
+    before = await manager.async_get(item.id)
+    updated = await edit(
+        manager,
+        item.id,
+        native,
+        title="Example renamed",
+        escalation={"initial_delay_minutes": 1, "repeat_minutes": 5, "max_attempts": 1},
+    )
+    assert updated.occurrence_history == before.occurrence_history
+    assert manager.scheduled_for is None
+    await env.tick(10 * MIN)
+    assert len(env.dispatcher.calls) == 2
+    # Deliberately changing the policy starts a fresh budget.
+    changed = await edit(manager, item.id, native, escalation=EscalationPolicy(2, 5, 3))
+    assert changed.occurrence_history[-1].escalation_attempt_count == 0
+    assert (
+        changed.occurrence_history[-1].escalation_history
+        == before.occurrence_history[-1].escalation_history
+    )
+    assert manager.scheduled_for == START + 12 * MIN
+    await env.tick(12 * MIN)
+    assert len(env.dispatcher.calls) == 3
+    occurrence = (await manager.async_get(item.id)).occurrence_history[-1]
+    assert occurrence.escalation_attempt_count == 1
+    assert [attempt.number for attempt in occurrence.escalation_history] == [1, 2]

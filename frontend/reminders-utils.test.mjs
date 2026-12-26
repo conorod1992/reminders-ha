@@ -11,6 +11,7 @@ import {
   outstandingOccurrences,
   localDateTime,
   quickTimeParts,
+  relativeQuickDue,
   recurrenceSummary,
   reminderNextStep,
   scheduledLocalSummary,
@@ -267,4 +268,19 @@ test("unresolved actions are matched to individual occurrences, with resolved hi
     ],
   }), []);
   assert.deepEqual(outstandingOccurrences(null), []);
+});
+
+test("relative shortcuts preserve elapsed time across both daylight saving transitions", () => {
+  const zone = "Europe/Dublin";
+  for (const [at, expected, time] of [
+    ["2026-10-25T00:55:21.000Z", "2026-10-25T01:05:21.000Z", "01:05"],
+    ["2026-10-25T01:55:21.000Z", "2026-10-25T02:05:21.000Z", "02:05"],
+    ["2026-03-29T00:55:21.000Z", "2026-03-29T01:05:21.000Z", "02:05"],
+  ]) {
+    assert.equal(relativeQuickDue("10m", at), expected);
+    assert.equal(quickTimeParts("10m", zone, at).time, time);
+    assert.equal(Date.parse(relativeQuickDue("1h", at)) - Date.parse(at), 3600000);
+    assert.equal(Date.parse(relativeQuickDue("30m", at)) - Date.parse(at), 1800000);
+    assert.equal(relativeQuickDue("tomorrow", at), null);
+  }
 });

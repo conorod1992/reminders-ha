@@ -176,3 +176,24 @@ def test_deserialize_rolls_back_only_unfinished_awaiting_claims() -> None:
     assert recovered.escalation_attempt_count == 1
     assert [attempt.number for attempt in recovered.escalation_history] == [1]
     assert recovered.next_escalation_at == now - timedelta(minutes=1)
+
+
+def test_interrupted_repeat_recovers_only_the_current_budget() -> None:
+    now = datetime.now(UTC)
+    reminder = _awaiting_reminder(now)
+    occurrence = reminder.occurrence_history[0].updated(
+        escalation_attempt_count=1,
+        escalation_history=(
+            EscalationAttempt(
+                1, now - timedelta(hours=1), succeeded_channels=("phone",)
+            ),
+            EscalationAttempt(2, now, in_flight=True),
+        ),
+        next_escalation_at=None,
+    )
+    reminder = reminder.updated(occurrence_history=(occurrence,))
+    restored, _ = deserialize_storage(serialize_storage({reminder.id: reminder}, {}))
+    recovered = restored[reminder.id].occurrence_history[0]
+    assert recovered.escalation_attempt_count == 0
+    assert recovered.escalation_history == occurrence.escalation_history[:1]
+    assert recovered.next_escalation_at == now

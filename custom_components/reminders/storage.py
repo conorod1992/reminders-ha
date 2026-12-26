@@ -389,11 +389,15 @@ def _recover_interrupted_escalation(occurrence: Any) -> Any:
     )
     retry_at = min(attempt.attempted_at for attempt in in_flight)
     return occurrence.updated(
+        # The budget counts only attempts under the current policy. An older
+        # policy may have finished several attempts, or changed during a send.
         escalation_attempt_count=max(
-            (attempt.number for attempt in completed), default=0
+            occurrence.escalation_attempt_count - len(in_flight), 0
         ),
         escalation_history=completed,
-        next_escalation_at=retry_at,
+        next_escalation_at=retry_at
+        if occurrence.escalation_attempt_count
+        else occurrence.next_escalation_at,
     )
 
 

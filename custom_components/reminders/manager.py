@@ -755,6 +755,7 @@ class ReminderManager:
                 "available_from",
                 "expires_at",
                 "recurrence",
+                "escalation",
             ):
                 if unchanged in changes and changes[unchanged] == getattr(
                     current, unchanged
@@ -918,26 +919,7 @@ class ReminderManager:
                     )
                 changes["status"] = ReminderStatus.PENDING
             if "escalation" in changes:
-                policy = changes["escalation"]
-                rewritten: list[Occurrence] = []
-                for item in history:
-                    if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT:
-                        rewritten.append(
-                            item.updated(
-                                next_escalation_at=(
-                                    now
-                                    + timedelta(minutes=policy.initial_delay_minutes)
-                                    if policy is not None
-                                    else None
-                                ),
-                                escalation_attempt_count=0,
-                                escalation_history=(),
-                            )
-                        )
-                    else:
-                        # Completed/resolved occurrence history is durable evidence.
-                        rewritten.append(item)
-                history = rewritten
+                history = _rebase_escalations(history, changes["escalation"], now)
             if (
                 "expires_after_seconds" in changes
                 and current.status is ReminderStatus.WAITING_FOR_CONTEXT
@@ -3156,14 +3138,16 @@ class ReminderManager:
             ):
                 return
             attempt = EscalationAttempt(
-                item.escalation_attempt_count + 1,
+                item.escalation_history[-1].number + 1
+                if item.escalation_history
+                else 1,
                 effective_now,
                 suppressed_channels=suppressed,
                 in_flight=True,
             )
             claimed = item.updated(
                 next_escalation_at=None,
-                escalation_attempt_count=attempt.number,
+                escalation_attempt_count=item.escalation_attempt_count + 1,
                 escalation_history=(*item.escalation_history, attempt),
             )
             candidate = dict(self._reminders)
@@ -3213,7 +3197,11 @@ class ReminderManager:
                     escalation_history=(*found.escalation_history[:-1], finished),
                 )
                 escalation = current.escalation
-                if escalation is not None and updated.can_escalate(escalation):
+                if (
+                    updated.next_escalation_at is None
+                    and escalation is not None
+                    and updated.can_escalate(escalation)
+                ):
                     updated = updated.updated(
                         next_escalation_at=effective_now
                         + timedelta(minutes=escalation.repeat_minutes)
@@ -3993,6 +3981,19 @@ def _coerce_trigger(
     if value is None or isinstance(value, TriggerDefinition):
         return value
     return TriggerDefinition.from_dict(value)
+
+
+def _rebase_escalations(
+    history: list[Occurrence], policy: EscalationPolicy | None, now: datetime
+) -> list[Occurrence]:
+    """Start a new budget on a policy change without erasing dispatch history."""
+    deadline = now + timedelta(minutes=policy.initial_delay_minutes) if policy else None
+    return [
+        item.updated(next_escalation_at=deadline, escalation_attempt_count=0)
+        if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        else item
+        for item in history
+    ]
 
 
 def _coerce_escalation(

@@ -126,13 +126,18 @@ export function scheduledLocalSummary(date, time, timeZone, locale = undefined) 
 }
 
 
-export function quickTimeParts(choice, timeZone, now = Date.now()) {
-  const instant = new Date(now);
+export function relativeQuickDue(choice, now = Date.now()) {
   if (["10m", "30m", "1h"].includes(choice)) {
     const minutes = { "10m": 10, "30m": 30, "1h": 60 }[choice];
-    return zonedInputParts(new Date(instant.getTime() + minutes * 60000), timeZone);
+    return new Date(new Date(now).getTime() + minutes * 60000).toISOString();
   }
-  const today = zonedInputParts(instant, timeZone);
+  return null;
+}
+
+export function quickTimeParts(choice, timeZone, now = Date.now()) {
+  const due = relativeQuickDue(choice, now);
+  if (due) return zonedInputParts(due, timeZone);
+  const today = zonedInputParts(new Date(now), timeZone);
   if (choice === "later") {
     const currentHour = Number(today.time.slice(0, 2));
     // Do not silently offer 23:59 when it is already too late to choose

@@ -8,6 +8,7 @@ import {
   historyHighlights,
   localDateTime,
   quickTimeParts,
+  relativeQuickDue,
   recurrenceSummary,
   suggestedStates,
   triggerRepeatSummary,
@@ -455,7 +456,7 @@ class RemindersManagementPanel extends HTMLElement {
     const zone = rule?.timezone || this._hass.config.time_zone;
     const dueParts = rule
       ? { date: rule.anchor_local.slice(0, 10), time: rule.anchor_local.slice(11, 16) }
-      : duplicate
+      : duplicate || (reminder && !reminder.due)
         ? { date: "", time: "" }
         : zonedInputParts(source?.due, zone);
     const dialog = this.shadowRoot.querySelector("#dialog");
@@ -594,11 +595,23 @@ class RemindersManagementPanel extends HTMLElement {
     const expiryPresets = [1800, 3600, 10800];
     form.elements.expires_after_preset.value = expiry == null ? "" : expiryPresets.includes(expiry) ? String(expiry) : "custom";
     form.elements.expires_after_minutes.value = expiry ? Math.ceil(expiry / 60) : 60;
+    // The form displays only minutes. Leave untouched instants, snoozes and
+    // non-minute expiry windows on the server at their original precision.
+    form._initialTimes = Object.fromEntries(
+      ["date", "time", "available_from", "expires_at", "expires_after_preset", "expires_after_minutes"]
+        .map((name) => [name, form.elements[name].value]),
+    );
     form.elements.missed_occurrence_policy.value = source?.missed_occurrence_policy || "remind_on_startup";
     if (this._hass.user?.is_admin) {
       const label = document.createElement("label");
       label.textContent = "Recipient";
       const select = this._userSelect(source?.user_id || this._hass.user.id);
+      if (reminder?.user_id && select.value !== reminder.user_id) {
+        const owner = new Option("Current recipient (not in the user list)", reminder.user_id, true, true);
+        owner.disabled = true;
+        select.add(owner);
+        select.value = reminder.user_id;
+      }
       select.name = "user_id";
       label.append(select);
       dialog.querySelector("#owner").append(label);
@@ -635,19 +648,23 @@ class RemindersManagementPanel extends HTMLElement {
         button.title = "No later-today time is available; choose a date or tomorrow morning.";
       }
       button.onclick = () => {
-        const parts = quickTimeParts(button.dataset.quick, this._hass.config.time_zone);
+        const now = Date.now();
+        const parts = quickTimeParts(button.dataset.quick, this._hass.config.time_zone, now);
         if (!parts) {
           button.disabled = true;
           button.title = "No later-today time is available; choose a date or tomorrow morning.";
           return;
         }
         form.elements.date.value = parts.date; form.elements.time.value = parts.time;
+        form._relativeDue = relativeQuickDue(button.dataset.quick, now);
         for (const other of dialog.querySelectorAll("[data-quick]")) other.classList.toggle("selected", other === button);
+        this._updateBehaviorSummary(form);
       };
     }
     for (const button of dialog.querySelectorAll("[data-days]")) button.onclick = () => {
       const selected = button.dataset.days === "weekday" ? WEEKDAYS.slice(0, 5) : WEEKDAYS.slice(5);
       for (const input of form.querySelectorAll("[name=weekday]")) input.checked = selected.includes(input.value);
+      this._updateBehaviorSummary(form);
     };
     if (form.elements.repeat) form.elements.repeat.onchange = () => this._syncRecurrence(form, form.elements.repeat.checked);
     form.elements.activation_type.onchange = () => this._syncActivation(form);
@@ -668,7 +685,14 @@ class RemindersManagementPanel extends HTMLElement {
     this._syncActivation(form);
     this._syncAdvancedContexts(form);
     this._syncDelivery(dialog);
-    const updateSummary = () => this._updateBehaviorSummary(form);
+    const updateSummary = (event) => {
+      if (["date", "time"].includes(event?.target?.name)) {
+        form._relativeDue = null;
+        for (const button of form.querySelectorAll("[data-quick]")) button.classList.remove("selected");
+        this._syncTimeRequired(form);
+      }
+      this._updateBehaviorSummary(form);
+    };
     form.addEventListener("input", updateSummary);
     form.addEventListener("change", updateSummary);
     updateSummary();
@@ -743,12 +767,20 @@ class RemindersManagementPanel extends HTMLElement {
     form.querySelector("#trigger-activation").classList.toggle("hidden", !triggered);
     for (const item of form.querySelectorAll(".trigger-advanced")) item.classList.toggle("hidden", !triggered);
     form.querySelector(".repeat-toggle")?.classList.toggle("hidden", triggered);
-    form.elements.date.required = !triggered;
-    form.elements.time.required = !triggered;
+    this._syncTimeRequired(form);
     if (triggered && form.elements.repeat) form.elements.repeat.checked = false;
     this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true"));
     this._syncTriggerType(form);
     for (const item of form.querySelectorAll(".context-option")) item.classList.toggle("hidden", triggered);
+  }
+
+  _syncTimeRequired(form) {
+    const original = form._editingReminder;
+    const noSchedule = original?.activation_type === "time" && !original.due && !original.recurring;
+    const required = form.elements.activation_type.value === "time"
+      && (!noSchedule || Boolean(form.elements.date.value || form.elements.time.value));
+    form.elements.date.required = required;
+    form.elements.time.required = required;
   }
 
   _syncTriggerType(form) {
@@ -783,8 +815,10 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   _recurrenceData(form) {
+    const local = localDateTime(form.elements.date.value, form.elements.time.value);
+    const anchor = form._editingReminder?.recurrence?.anchor_local;
     const data = {
-      first_reminder: localDateTime(form.elements.date.value, form.elements.time.value),
+      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : local,
       frequency: form.elements.frequency.value,
       interval: Number(form.elements.interval.value),
       timezone: form.elements.timezone.value,
@@ -809,7 +843,7 @@ class RemindersManagementPanel extends HTMLElement {
       interval: rule.interval,
       timezone: rule.timezone,
     };
-    if (rule.frequency === "weekly") stored.weekdays = rule.weekdays;
+    if (rule.frequency === "weekly") stored.weekdays = WEEKDAYS.filter((day) => rule.weekdays.includes(day));
     if (rule.frequency === "monthly") {
       stored.monthly_mode = rule.monthly_mode;
       if (rule.monthly_mode === "day_of_month") stored.day_of_month = rule.day_of_month;
@@ -818,8 +852,11 @@ class RemindersManagementPanel extends HTMLElement {
     }
     stored.end_date = rule.end_date || null;
     stored.occurrence_count = rule.occurrence_count || null;
-    const selected = { ...data, first_reminder: String(data.first_reminder).slice(0, 19) };
-    return JSON.stringify(selected) !== JSON.stringify(stored);
+    return Object.entries(stored).some(([key, value]) => {
+      if (key === "first_reminder") return String(data[key]).slice(0, 19) !== value;
+      if (key === "weekdays") return JSON.stringify(data[key]) !== JSON.stringify(value);
+      return (data[key] ?? null) !== value;
+    });
   }
 
   _triggerData(form, prefix = "") {
@@ -925,7 +962,17 @@ class RemindersManagementPanel extends HTMLElement {
     if (triggered) lines.push(`activate when the selected ${form.elements.trigger_type.value.replaceAll("_", " ")} condition happens`);
     else if (form.elements.date.value && form.elements.time.value) {
       const timezone = recurring ? (form.elements.timezone.value || this._hass.config.time_zone) : this._hass.config.time_zone;
-      lines.push(`remind you ${scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, this._hass.locale?.language)}`);
+      const local = scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, this._hass.locale?.language);
+      const exact = !recurring && form._relativeDue;
+      const offset = exact ? new Intl.DateTimeFormat(this._hass.locale?.language, {
+        timeZone: timezone, timeZoneName: "shortOffset",
+      }).formatToParts(new Date(exact)).find((part) => part.type === "timeZoneName")?.value : "";
+      lines.push(`${recurring ? "start the series" : "remind you"} ${local}${offset ? " " + offset : ""}`);
+    } else if (form._editingReminder) lines.push("keep the current status without scheduling another delivery");
+    const recipient = form.elements.user_id;
+    if (recipient?.selectedOptions.length) {
+      const transfer = form._editingReminder && recipient.value !== form._editingReminder.user_id;
+      lines.push(`${transfer ? "transfer this reminder and its history to" : "keep this reminder for"} ${recipient.selectedOptions[0].text}`);
     }
     if (recurring) {
       if (form._editingReminder?.recurrence) {
@@ -974,7 +1021,16 @@ class RemindersManagementPanel extends HTMLElement {
       ? Number(form.elements.expires_after_minutes.value) * 60
       : Number(expiryPreset);
     else if (!triggered && reminder) data.expires_after_seconds = null;
-    if (form.elements.user_id) data.user_id = form.elements.user_id.value;
+    if (reminder && form._initialTimes
+        && form.elements.expires_after_preset.value === form._initialTimes.expires_after_preset
+        && form.elements.expires_after_minutes.value === form._initialTimes.expires_after_minutes) {
+      delete data.expires_after_seconds;
+    }
+    const recipient = form.elements.user_id;
+    if (recipient && (!reminder || recipient.value !== reminder.user_id)) {
+      if (reminder && !globalThis.confirm(`Transfer this reminder and its history to ${recipient.selectedOptions[0].text}?`)) return;
+      data.user_id = recipient.value;
+    }
     if (data.delivery_mode === "custom") {
       data.channels = [...form.querySelectorAll("[name=channel]:checked")].map((input) => input.value);
       data.notify_targets = this._selected(form.elements.notify_targets);
@@ -995,10 +1051,10 @@ class RemindersManagementPanel extends HTMLElement {
       data.cooldown_seconds = form.elements.cooldown_preset.value === "custom" ? Number(form.elements.cooldown_seconds.value) : Number(form.elements.cooldown_preset.value);
       if (form.elements.trigger_description.value) data.trigger_description = form.elements.trigger_description.value;
       else if (reminder) data.trigger_description = null;
-      if (form.elements.available_from.value) data.available_from = form.elements.available_from.value;
-      else if (reminder) data.available_from = null;
-      if (form.elements.expires_at.value) data.expires_at = form.elements.expires_at.value;
-      else if (reminder) data.expires_at = null;
+      for (const name of ["available_from", "expires_at"]) {
+        const value = form.elements[name].value;
+        if (reminder ? value !== form._initialTimes?.[name] : value) data[name] = value || null;
+      }
     } else {
       if (recurring) {
         const recurrenceData = this._recurrenceData(form);
@@ -1007,7 +1063,11 @@ class RemindersManagementPanel extends HTMLElement {
           recurrenceData.occurrence_count = form.elements.occurrence_count.value ? Number(form.elements.occurrence_count.value) : null;
         }
         if (!reminder || this._recurrenceChanged(recurrenceData, reminder.recurrence)) Object.assign(data, recurrenceData);
-      } else data.due = localDateTime(form.elements.date.value, form.elements.time.value);
+      } else if (!reminder || reminder.activation_type === "trigger"
+          || form.elements.date.value !== form._initialTimes?.date
+          || form.elements.time.value !== form._initialTimes?.time) {
+        data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);
+      }
       if (recurring) data.missed_occurrence_policy = form.elements.missed_occurrence_policy.value;
     }
       if (reminder) {
