@@ -45,12 +45,13 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   set hass(value) {
-    const previous = this._hass?.user;
-    const switched = previous && value?.user && (
-      previous.id !== value.user.id || previous.is_admin !== value.user.is_admin
+    const previous = this._panelOwner || this._hass?.user;
+    const switched = previous && (
+      !value?.user || previous.id !== value.user.id || previous.is_admin !== value.user.is_admin
     );
+    const reconnected = previous && this._hass?.connection !== value?.connection;
+    if (switched || reconnected) this._stopPanel({ keepDialog: !switched });
     if (switched) {
-      this._stopPanel();
       this._items = [];
       this._history = [];
       this._users = [];
@@ -61,10 +62,13 @@ class RemindersManagementPanel extends HTMLElement {
       this._loadedFilterKey = this._filtersKey = undefined;
       this._lastListAnnouncement = undefined;
     }
+    if (switched || !this._panelOwner) {
+      this._panelOwner = value?.user && { id: value.user.id, is_admin: value.user.is_admin };
+    }
     this._hass = value;
     if (switched && this.isConnected) this._renderShell();
     for (const picker of this.shadowRoot?.querySelectorAll("ha-entity-picker") || []) picker.hass = value;
-    if (this.isConnected && !this._started) this._start();
+    if (value?.user && this.isConnected && !this._started) this._start();
   }
   get hass() { return this._hass; }
   set narrow(value) { this.toggleAttribute("narrow", Boolean(value)); }
@@ -73,23 +77,28 @@ class RemindersManagementPanel extends HTMLElement {
 
   connectedCallback() {
     this._renderShell();
-    if (this._hass && !this._started) this._start();
+    if (this._hass?.user && !this._started) this._start();
   }
 
   disconnectedCallback() {
     this._stopPanel();
   }
 
-  _stopPanel() {
+  _stopPanel({ keepDialog = false } = {}) {
     // The browser captures lifecycle callbacks when the element is defined.
     // Delegate so the startup module can retire its in-flight work as well.
     this._disconnectStartup?.();
     clearTimeout(this._searchTimer);
     this._searchTimer = undefined;
     this._openMenuIds = undefined;
-    const dialog = this.shadowRoot?.querySelector?.("#dialog");
-    this._cancelSchedulePreview(dialog?.querySelector?.("form"));
-    if (dialog) dialog._preferencesSession = undefined;
+    if (!keepDialog) {
+      this._pendingActions = undefined;
+      const dialog = this.shadowRoot?.querySelector?.("#dialog");
+      this._cancelSchedulePreview(dialog?.querySelector?.("form"));
+      if (dialog) {
+        dialog._session = dialog._preferencesSession = dialog._deliveryTest = undefined;
+      }
+    }
     if (this._unsubscribe) this._unsubscribe();
     this._unsubscribe = undefined;
     this._started = false;
@@ -382,7 +391,7 @@ class RemindersManagementPanel extends HTMLElement {
     if (!reminder.managed_externally) menu.append(this._action("Edit", () => this._openReminderForm(reminder)));
     menu.append(this._action("Duplicate", () => this._openReminderForm(null, reminder)));
     if (reminder.recurring && (reminder.due || reminder.paused) && !reminder.managed_externally) {
-      menu.append(this._action(reminder.paused ? "Resume series" : "Pause series", () => this._seriesAction(reminder, reminder.paused ? "resume" : "pause")));
+      menu.append(this._action(reminder.paused ? "Resume series" : "Pause series", () => this._runAction(reminder.paused ? "resume" : "pause", { reminder_id: reminder.id })));
       if (!reminder.paused) menu.append(this._action("Skip next", () => this._confirmSkip(reminder)));
     }
     menu.append(this._action("Delete", () => this._confirmDelete(reminder), "danger"));
@@ -771,11 +780,16 @@ class RemindersManagementPanel extends HTMLElement {
     form.elements.title.focus();
   }
 
-  _showDialog(dialog) {
+  _showDialog(dialog, preferenceSession = undefined) {
+    const session = dialog._session = {};
+    dialog._preferencesSession = preferenceSession;
+    dialog._deliveryTest = undefined;
     const opener = this.shadowRoot?.activeElement;
     const label = dialog.querySelector?.("h2")?.textContent;
     if (label) dialog.setAttribute?.("aria-label", label);
-    dialog.addEventListener?.("close", () => opener?.focus?.(), { once: true });
+    dialog.addEventListener?.("close", () => {
+      if (dialog._session === session && !dialog.open) opener?.focus?.();
+    }, { once: true });
     dialog.showModal();
   }
 
@@ -1093,8 +1107,10 @@ class RemindersManagementPanel extends HTMLElement {
     list.replaceChildren(...lines.map((text) => { const item = document.createElement("li"); item.textContent = text; return item; }));
   }
 
-  async _saveReminder(dialog, form, reminder) {
+  async _saveReminder(dialog, form, reminder, nativeState = null) {
     if (form._saving) return;
+    const session = dialog._session;
+    const active = () => dialog._session === session && dialog.open !== false;
     form._saving = true;
     const save = form.querySelector("[type=submit]");
     const errorHost = form.querySelector(".form-error");
@@ -1169,14 +1185,18 @@ class RemindersManagementPanel extends HTMLElement {
       if (reminder) {
         data.reminder_id = reminder.id;
         data.activation_type = triggered ? "trigger" : "time";
-        await this._call("update", data);
-      } else await this._call(triggered ? "create_triggered" : recurring ? "create_recurring" : "create", data);
+      }
+      const action = reminder ? "update" : triggered ? "create_triggered" : recurring ? "create_recurring" : "create";
+      if (nativeState) await this._saveNative(action, data, nativeState);
+      else await this._call(action, data);
+      if (!active()) return;
       // Close once committed. A refresh error must not imply that Save failed:
       // retrying Create at that point would produce a duplicate reminder.
       dialog.close();
       try { await this._load(); }
       catch (error) { this._showError(error); }
     } catch (error) {
+      if (!active()) return;
       errorHost.textContent = error?.message || String(error);
       errorHost.classList.remove("hidden");
       errorHost.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1209,11 +1229,45 @@ class RemindersManagementPanel extends HTMLElement {
     this._showDialog(dialog);
   }
 
-  async _doSnooze(dialog, reminder, data) {
-    try { await this._call("snooze", { reminder_id: reminder.id, ...(dialog._snoozeOccurrenceId ? { occurrence_id: dialog._snoozeOccurrenceId } : {}), ...data }); }
-    catch (error) { this._dialogError(dialog, error); return; }
-    dialog.close();
-    try { await this._load(); } catch (error) { this._showError(error); }
+  _doSnooze(dialog, reminder, data) {
+    return this._runAction("snooze", {
+      reminder_id: reminder.id,
+      ...(dialog._snoozeOccurrenceId ? { occurrence_id: dialog._snoozeOccurrenceId } : {}),
+      ...data,
+    }, dialog);
+  }
+
+  async _runAction(command, payload, dialog = null) {
+    const generation = this._startupGeneration;
+    const session = dialog?._session;
+    const pending = this._pendingActions ??= new Set();
+    const key = JSON.stringify([command, payload.reminder_id, payload.occurrence_id]);
+    if (session?.busy || pending.has(key)) return;
+    pending.add(key);
+    if (session) session.busy = true;
+    const controls = dialog?.querySelectorAll?.("button:not(.cancel)") || [];
+    const current = () => generation === this._startupGeneration
+      && dialog?._session === session && dialog?.open !== false;
+    for (const control of controls) control.disabled = true;
+    try {
+      await this._call(command, payload);
+    } catch (error) {
+      if (current()) {
+        if (dialog) this._dialogError(dialog, error);
+        else this._showError(error);
+      }
+      return;
+    } finally {
+      pending.delete(key);
+      if (session) session.busy = false;
+      for (const control of controls) control.disabled = false;
+    }
+    if (!current()) return;
+    // The change is committed. A failed list refresh must not invite the
+    // user to repeat the action, especially a skip or a snooze.
+    dialog?.close();
+    try { await this._load(); }
+    catch (error) { if (generation === this._startupGeneration) this._showError(error); }
   }
 
   _dialogError(dialog, error) {
@@ -1222,72 +1276,37 @@ class RemindersManagementPanel extends HTMLElement {
     host.textContent = error?.message || String(error);
   }
 
-  async _retryFailed(reminder) {
-    // Reuse the existing durable rescheduling path and owner checks.
-    // It creates a new occurrence while retaining the failed attempt in history.
-    try {
-      await this._call("snooze", {
-        reminder_id: reminder.id,
-        due: new Date().toISOString(),
-      });
-      await this._load();
-    } catch (error) { this._showError(error); }
+  _retryFailed(reminder) {
+    return this._runAction("snooze", { reminder_id: reminder.id, due: new Date().toISOString() });
   }
 
-  async _acknowledge(reminder, occurrenceId) {
-    try { await this._call("acknowledge", { reminder_id: reminder.id, occurrence_id: occurrenceId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _acknowledge(reminder, occurrenceId) {
+    return this._runAction("acknowledge", { reminder_id: reminder.id, occurrence_id: occurrenceId });
   }
 
-  async _complete(reminder, occurrenceId) {
-    try { await this._call("complete", { reminder_id: reminder.id, occurrence_id: occurrenceId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _complete(reminder, occurrenceId) {
+    return this._runAction("complete", { reminder_id: reminder.id, occurrence_id: occurrenceId });
   }
 
-  async _externalAction(reminder, occurrenceId, externalActionId) {
-    try { await this._call("external_action", { reminder_id: reminder.id, occurrence_id: occurrenceId, external_action_id: externalActionId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _externalAction(reminder, occurrenceId, externalActionId) {
+    return this._runAction("external_action", {
+      reminder_id: reminder.id, occurrence_id: occurrenceId, external_action_id: externalActionId,
+    });
   }
 
   _confirmDelete(reminder) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     dialog.innerHTML = `<div class="dialog"><h2>Delete reminder?</h2><p>${reminder.recurring ? "This removes the whole series and its retained history." : "This reminder will be permanently removed."}</p><div class="dialog-actions"><button class="secondary cancel">Cancel</button><button class="danger confirm">Delete</button></div></div>`;
     dialog.querySelector(".cancel").onclick = () => dialog.close();
-    dialog.querySelector(".confirm").onclick = async () => {
-      try { await this._call("delete", { reminder_id: reminder.id }); dialog.close(); await this._load(); }
-      catch (error) { this._dialogError(dialog, error); }
-    };
+    dialog.querySelector(".confirm").onclick = () => this._runAction("delete", { reminder_id: reminder.id }, dialog);
     this._showDialog(dialog);
-  }
-
-  async _seriesAction(reminder, action, dialog = null) {
-    try {
-      await this._call(action, { reminder_id: reminder.id });
-    } catch (error) {
-      if (dialog) this._dialogError(dialog, error); else this._showError(error);
-      return false;
-    }
-    // The action is committed. A subsequent refresh failure must not invite
-    // another click that could skip an additional occurrence.
-    try { await this._load(); }
-    catch (error) { this._showError(error); }
-    return true;
   }
 
   _confirmSkip(reminder) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     dialog.innerHTML = `<div class="dialog"><h2>Skip next occurrence?</h2><p>Skip <strong>${this._formatDate(reminder.scheduled_due || reminder.due)}</strong>?</p><p class="hint">The series will continue normally from the following scheduled occurrence.</p><div class="dialog-actions"><button class="secondary cancel">Cancel</button><button class="confirm">Skip next</button></div></div>`;
     dialog.querySelector(".cancel").onclick = () => dialog.close();
-    const confirm = dialog.querySelector(".confirm");
-    confirm.onclick = async () => {
-      if (confirm.disabled) return;
-      confirm.disabled = true;
-      try {
-        if (await this._seriesAction(reminder, "skip_next", dialog)) dialog.close();
-      } finally {
-        confirm.disabled = false;
-      }
-    };
+    dialog.querySelector(".confirm").onclick = () => this._runAction("skip_next", { reminder_id: reminder.id }, dialog);
     this._showDialog(dialog);
   }
 
@@ -1341,7 +1360,7 @@ class RemindersManagementPanel extends HTMLElement {
     };
     for (const button of dialog.querySelectorAll("[data-test]")) button.onclick = () => this._testDelivery(dialog, target, button.dataset.test);
     if (!this._hass.user?.is_admin) dialog.querySelector(".mobile-app-label")?.classList.add("hidden");
-    this._showDialog(dialog);
+    this._showDialog(dialog, preferenceSession);
     await load(target);
   }
 

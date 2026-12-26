@@ -128,6 +128,7 @@ test("dialogs expose their title and restore keyboard focus after closing", () =
   panel._showDialog(dialog);
   assert.equal(dialog.label, "Edit reminder");
   assert.equal(dialog.open, true);
+  dialog.open = false;
   handlers.get("close")();
   assert.equal(focused, 1);
 });
@@ -294,4 +295,36 @@ test("reopening preferences while a previous save is pending isolates both saves
   calls[1].resolve({ preferences: { name: "current" } });
   assert.equal(await second, true);
   assert.equal(panel._preferences.name, "current");
+});
+
+
+test("a pending native save cannot change another form's transport or close its dialog", async () => {
+  await import("../custom_components/reminders/frontend/reminders-panel-polish.js");
+  const { panel, dialog, form } = makeSaveFixture();
+  dialog.showModal = () => {};
+  const calls = [];
+  let finish;
+  const delay = new Promise((resolve) => { finish = resolve; });
+  panel._hass = { callWS: async (msg) => {
+    calls.push(msg);
+    if (calls.length === 1) await delay;
+    return {};
+  } };
+  panel._load = async () => true;
+  form._nativeRules = {
+    activation: [], deliveryTriggers: [], deliveryConditions: [],
+    completion: [{ trigger: "event", event_type: "private_completion" }],
+  };
+  form.elements.complete_when_enabled.checked = true;
+  panel._showDialog(dialog);
+  const first = panel._saveReminder(dialog, form, null);
+  const next = makeSaveFixture();
+  panel._showDialog(dialog);
+  await panel._saveReminder(dialog, next.form, null);
+  finish();
+  await first;
+  assert.deepEqual(calls.map((msg) => msg.type), ["reminders/create_native_scheduled", "reminders/create"]);
+  assert.deepEqual(calls[0].completion_triggers, form._nativeRules.completion);
+  assert.equal(calls[1].completion_triggers, undefined);
+  assert.equal(dialog.closeCount, 1);
 });

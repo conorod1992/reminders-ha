@@ -187,3 +187,59 @@ test("first-run preferences cannot replace an open reminder draft", async () => 
   assert.equal(opened, 0);
   panel.disconnectedCallback();
 });
+
+
+test("losing the signed-in user retires private data before another session starts", async () => {
+  const panel = panelFixture();
+  let stops = 0, requests = 0;
+  panel._renderShell = () => {};
+  panel._hass.user = { id: "original", is_admin: true };
+  panel._hass.connection.subscribeMessage = async () => () => { stops++; };
+  panel._call = async (command) => {
+    requests++;
+    return command === "users" ? { users: [{ id: "private" }] } : { preferences: { configured: true } };
+  };
+  await panel._start();
+  const prior = requests;
+  panel._items = panel._history = [{ id: "private" }];
+  panel._scope = "all";
+  panel.hass = null;
+  assert.equal(stops, 1);
+  assert.deepEqual(panel._items, []);
+  assert.deepEqual(panel._history, []);
+  assert.deepEqual(panel._users, []);
+  assert.equal(panel._scope, "mine");
+  assert.equal(panel._preferences, null);
+  panel.hass = { user: null };
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests, prior);
+  const started = deferred();
+  panel.hass = {
+    user: { id: "next", is_admin: false },
+    connection: { subscribeMessage: async () => { started.resolve(); return () => { stops++; }; } },
+  };
+  await started.promise;
+  assert.equal(requests, prior + 1);
+  panel.disconnectedCallback();
+});
+
+test("replacing a connection for the same owner retires its live subscription", async () => {
+  const panel = panelFixture();
+  let stops = 0, starts = 0;
+  panel._renderShell = () => {};
+  const user = { id: "same", is_admin: false };
+  const connection = () => ({ subscribeMessage: async () => { starts++; return () => { stops++; }; } });
+  panel._hass = { user, connection: connection() };
+  await panel._start();
+  panel.hass = { ...panel._hass, states: {} };
+  assert.equal(starts, 1);
+  const next = connection();
+  panel.hass = { user, connection: next };
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(stops, 1);
+  assert.equal(starts, 2);
+  panel.hass = { user, connection: next };
+  assert.equal(stops, 1);
+  panel.disconnectedCallback();
+  assert.equal(stops, 2);
+});

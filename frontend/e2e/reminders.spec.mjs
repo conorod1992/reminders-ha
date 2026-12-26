@@ -182,6 +182,72 @@ async function rename(panel, original) {
 test.describe("edits preserve unrelated reminder state", () => {
   test.skip(process.env.HA_E2E_MUTATE !== "1", "Requires disposable test mutations");
 
+  test("a native rename sends the three rule lists in one scheduled update", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create_native_scheduled", {
+      title: "Native rules", due: new Date(Date.now() + 86400000).toISOString(),
+      delivery_triggers: [{ trigger: "event", event_type: "reminders_test_wait" }],
+      delivery_conditions: [{ condition: "state", entity_id: "input_boolean.review_ready", state: "on" }],
+      completion_triggers: [{ trigger: "event", event_type: "reminders_test_done" }],
+    });
+    try {
+      await panel.evaluate((element) => {
+        const call = element._call.bind(element);
+        element.mutations = [];
+        element._call = (action, data) => {
+          if (["update", "set_native_rules", "update_native_scheduled"].includes(action)) element.mutations.push(action);
+          return call(action, data);
+        };
+      });
+      const saved = await rename(panel, reminder);
+      expect(await panel.evaluate((element) => element.mutations)).toEqual(["update_native_scheduled"]);
+      for (const key of ["delivery_triggers", "delivery_conditions", "completion_triggers"]) {
+        expect(saved[key]).toHaveLength(1);
+        expect(saved[key]).toEqual(reminder[key]);
+      }
+    } finally { await callReminder(panel, "delete", { reminder_id: reminder.id }); }
+  });
+
+  test("a delayed skip response cannot close a new draft", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create_recurring", {
+      title: "Skip while editing", frequency: "daily", interval: 1, timezone: "Europe/Dublin",
+      first_reminder: new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10) + "T09:30:00",
+      occurrence_count: 3,
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await panel.evaluate((element, record) => {
+        const call = element._call.bind(element);
+        const hold = Promise.withResolvers();
+        const done = Promise.withResolvers();
+        element._call = async (action, payload) => {
+          const result = await call(action, payload);
+          if (action === "skip_next") {
+            done.resolve();
+            await hold.promise;
+          }
+          return result;
+        };
+        element.waitForSkip = () => done.promise;
+        element.releaseSkip = () => hold.resolve();
+        element._confirmSkip(record);
+      }, reminder);
+      const dialog = panel.locator("dialog");
+      await dialog.locator(".confirm").click();
+      await expect(dialog.locator(".confirm")).toBeDisabled();
+      await panel.evaluate((element) => element.waitForSkip());
+      await dialog.locator(".cancel").click();
+      await panel.getByRole("button", { name: /add reminder/i }).click();
+      await dialog.locator('[name="title"]').fill("Keep this draft");
+      await panel.evaluate((element) => element.releaseSkip());
+      const saved = (await callReminder(panel, "get", target)).reminder;
+      expect(saved.occurrence_history.filter((row) => row.status === "skipped")).toHaveLength(1);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator('[name="title"]')).toHaveValue("Keep this draft");
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
   test("a rename keeps a completed occurrence complete", async ({ page }) => {
     const panel = await openReminders(page);
     const due = new Date(Date.now() - 180000);
