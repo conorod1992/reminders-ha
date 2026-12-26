@@ -1736,14 +1736,15 @@ class ReminderManager:
             {"type": TriggerType.NAMED, "trigger_id": trigger_id}
         )
         normalized = definition.trigger_id or ""
-        references = self._trigger_registry.named_references(normalized)
         owned = []
         async with self._lock:
-            for reference in references:
-                reminder_id = reference.partition("::")[0]
+            for reference in self._trigger_registry.named_references(normalized):
+                reminder_id, _, role = reference.partition("::")
                 reminder = self._reminders.get(reminder_id)
                 if reminder is not None and reminder.user_id == user_id:
-                    owned.append(reference)
+                    trigger = _trigger_for_duration_role(reminder, role or "activation")
+                    if trigger == definition:
+                        owned.append((reminder, role))
         result: dict[str, int | str] = {
             "trigger_id": normalized,
             "matched": len(owned),
@@ -1752,26 +1753,26 @@ class ReminderManager:
             "skipped_inactive": 0,
             "failed": 0,
         }
-        for reference in owned:
+        for expected, role in owned:
             try:
-                if "::" not in reference:
-                    outcome = await self.async_activate_trigger(
-                        reference,
-                        cause="named_trigger_service",
-                        context={"trigger_id": normalized},
-                    )
+                # Another send in this fan-out can yield to a transfer, edit,
+                # or deletion. Never apply the old hit to its replacement.
+                if self._reminders.get(expected.id) is not expected:
+                    outcome = "inactive"
                 else:
-                    await self._async_trigger_callback(
-                        reference,
+                    outcome = await self._async_apply_trigger(
+                        expected.id,
+                        role,
                         "named_trigger_service",
                         {"trigger_id": normalized},
                     )
-                    outcome = "activated"
             except Exception:
                 _LOGGER.exception("Error firing named reminder trigger")
                 outcome = "failed"
             key = {
                 "activated": "activated",
+                "completed": "activated",
+                "expired": "skipped_inactive",
                 "cooldown": "skipped_cooldown",
                 "inactive": "skipped_inactive",
                 "failed": "failed",
@@ -1783,10 +1784,19 @@ class ReminderManager:
         self, reminder_id: str, cause: str, context: dict[str, Any]
     ) -> None:
         reminder_id, separator, role = reminder_id.partition("::")
-        if self._unloaded:
+        expected = self._reminders.get(reminder_id)
+        if self._unloaded or expected is None:
             return
         duration_role = role if separator else "activation"
-        if not await self._async_trigger_permission_allowed(reminder_id, duration_role):
+        if cause not in {"duration_started", "duration_cancelled"}:
+            await self._async_apply_trigger(reminder_id, role, cause, context)
+            return
+        allowed = await self._async_trigger_permission_allowed(
+            reminder_id, duration_role
+        )
+        if self._reminders.get(reminder_id) is not expected:
+            return
+        if not allowed or cause == "duration_cancelled":
             await self._async_clear_trigger_duration(reminder_id, duration_role)
             return
         if cause == "duration_started":
@@ -1797,19 +1807,24 @@ class ReminderManager:
                 context=context,
             )
             return
-        if cause == "duration_cancelled":
-            await self._async_clear_trigger_duration(reminder_id, duration_role)
-            return
-        if not separator:
-            await self.async_activate_trigger(reminder_id, cause=cause, context=context)
-        elif role == "deliver_when":
-            await self.async_activate_delivery_context(
+
+    async def _async_apply_trigger(
+        self, reminder_id: str, role: str, cause: str, context: dict[str, Any]
+    ) -> str:
+        """Return the actual activation, delivery or completion outcome."""
+        if not role:
+            return await self.async_activate_trigger(
                 reminder_id, cause=cause, context=context
             )
-        elif role == "complete_when":
-            await self.async_complete_automatically(
+        if role == "deliver_when":
+            return await self.async_activate_delivery_context(
                 reminder_id, cause=cause, context=context
             )
+        if role == "complete_when":
+            return await self.async_complete_automatically(
+                reminder_id, cause=cause, context=context
+            )
+        return "inactive"
 
     async def async_activate_delivery_context(
         self,
@@ -1893,6 +1908,7 @@ class ReminderManager:
         _expected_duration_wait: TriggerDurationWait | None = None,
     ) -> str:
         """Resolve the occurrence affected by a bounded completion trigger."""
+        expected = self._reminders.get(reminder_id)
         if not await self._async_trigger_permission_allowed(
             reminder_id, "complete_when"
         ):
@@ -1900,7 +1916,12 @@ class ReminderManager:
         now = dt_util.utcnow()
         async with self._lock:
             current = self._reminders.get(reminder_id)
-            if self._unloaded or current is None or current.complete_when is None:
+            if (
+                self._unloaded
+                or current is None
+                or current is not expected
+                or current.complete_when is None
+            ):
                 return "inactive"
             current_wait = _trigger_duration_wait(current, "complete_when")
             if (
