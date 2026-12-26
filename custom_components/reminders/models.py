@@ -374,6 +374,7 @@ class Occurrence:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Deserialize occurrence history."""
+        token = data.get("notification_action_token")
         return cls(
             id=str(data["id"]),
             scheduled_due=_parse_datetime(data["scheduled_due"]),
@@ -448,9 +449,9 @@ class Occurrence:
             context_eligible_at=_optional_datetime(data.get("context_eligible_at")),
             expires_at=_optional_datetime(data.get("expires_at")),
             notification_action_token=(
-                str(data["notification_action_token"])
-                if data.get("notification_action_token")
-                else None
+                # Ignore a malformed token without losing the occurrence or
+                # preventing mobile actions on other records.
+                token if isinstance(token, str) and token and token.isascii() else None
             ),
             next_escalation_at=_optional_datetime(data.get("next_escalation_at")),
             escalation_attempt_count=int(data.get("escalation_attempt_count", 0)),

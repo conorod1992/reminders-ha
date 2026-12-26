@@ -1762,7 +1762,9 @@ class ReminderManager:
     async def _async_handle_mobile_action(self, action: str) -> None:
         payload = action.removeprefix(MOBILE_ACTION_PREFIX)
         token, separator, operation = payload.partition(":")
-        if not separator or not token:
+        # The opaque token is ASCII. Other apps can publish arbitrary event
+        # data and compare_digest rejects non-ASCII strings.
+        if not separator or not token or not token.isascii():
             return
         match: tuple[str, str, str] | None = None
         async with self._lock:
