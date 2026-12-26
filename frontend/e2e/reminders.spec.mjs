@@ -207,6 +207,22 @@ test.describe("edits preserve unrelated reminder state", () => {
       await callReminder(panel, "skip_next", target);
       const before = (await callReminder(panel, "get", target)).reminder;
       expect(before.due).not.toBe(reminder.due);
+      await panel.evaluate((element, record) => element._openReminderForm(record), before);
+      const dialog = panel.locator("dialog");
+      const summary = dialog.locator(".behavior-summary");
+      const exact = (value) => panel.evaluate((element, due) => {
+        const day = new Intl.DateTimeFormat(element._hass.locale?.language, {
+          timeZone: "Europe/Dublin", dateStyle: "medium",
+        }).format(new Date(due));
+        return `${day} at 09:00:42 (Europe/Dublin)`;
+      }, value);
+      await expect(summary).toContainText(await exact(before.due));
+      await dialog.locator('[name="interval"]').evaluate((input) => {
+        input.value = "2";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await expect(summary).toContainText(await exact(reminder.due));
+      await dialog.evaluate((host) => host.close());
       const saved = await rename(panel, before);
       expect(saved.recurrence).toEqual(before.recurrence);
     } finally { await callReminder(panel, "delete", target); }

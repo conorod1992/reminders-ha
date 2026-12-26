@@ -33,6 +33,9 @@ class PagingManager:
         self.native_trigger_failures_by_role = {"activation": 2}
         self.scheduled_for = None
 
+    def scheduler_health(self) -> dict[str, Any]:
+        return {}
+
     async def async_list_page(self, **kwargs: Any) -> tuple[list[Reminder], int]:
         self.calls.append(dict(kwargs))
         limit = int(kwargs.get("limit", 500))

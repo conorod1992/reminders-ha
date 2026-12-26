@@ -222,3 +222,40 @@ test("series comparison ignores property ordering and detects removing a limit",
   form.elements.time.value = "12:01";
   assert.equal(panel._recurrenceChanged(panel._recurrenceData(form), recurrence), true);
 });
+
+
+test("a stale recurrence preview cannot overwrite a newer schedule or a closed form", async (t) => {
+  const panel = new Panel();
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback) => { timers.push(callback); return timers.length; });
+  t.mock.method(globalThis, "clearTimeout", () => {});
+  panel._hass = { locale: { language: "en-GB" } };
+  const form = { isConnected: true };
+  const renders = [];
+  panel._updateBehaviorSummary = () => renders.push(form._schedulePreview.text);
+  const responses = [];
+  panel._call = (action, data) => {
+    assert.equal(action, "preview_recurrence");
+    assert.equal(data.limit, 1);
+    return new Promise((resolve) => responses.push(resolve));
+  };
+  const rule = { timezone: "Europe/Dublin", frequency: "daily", interval: 1 };
+  panel._nextOccurrenceSummary(form, rule);
+  panel._nextOccurrenceSummary(form, { ...rule });
+  assert.equal(timers.length, 1);
+  const first = timers[0]();
+  panel._nextOccurrenceSummary(form, { ...rule, interval: 2 });
+  const second = timers[1]();
+  responses[1]({ occurrences: ["2026-12-11T13:45:00Z"] });
+  await second;
+  responses[0]({ occurrences: ["2026-12-10T13:45:00Z"] });
+  await first;
+  assert.equal(renders.length, 1);
+  assert.match(renders[0], /11 Dec 2026 at 13:45/);
+  panel._nextOccurrenceSummary(form, rule);
+  const final = timers[2]();
+  panel._cancelSchedulePreview(form);
+  responses[2]({ occurrences: [] });
+  await final;
+  assert.equal(renders.length, 1);
+});

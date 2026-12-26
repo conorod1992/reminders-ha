@@ -89,13 +89,16 @@ class NativeReminderManager(ReminderManager):
             key
             for key, previous in self._reminders.items()
             if key not in reminders
-            or any(
-                getattr(previous, role) != getattr(reminders[key], role)
-                for role in (
-                    "activation_triggers",
-                    "delivery_triggers",
-                    "delivery_conditions",
-                    "completion_triggers",
+            or (
+                previous is not reminders[key]
+                and any(
+                    getattr(previous, role) != getattr(reminders[key], role)
+                    for role in (
+                        "activation_triggers",
+                        "delivery_triggers",
+                        "delivery_conditions",
+                        "completion_triggers",
+                    )
                 )
             )
         ]
@@ -122,6 +125,11 @@ class NativeReminderManager(ReminderManager):
     def native_trigger_failures_by_role(self) -> dict[str, int]:
         """Return privacy-safe native trigger failure counts by lifecycle role."""
         return self._native_runtime.failed_listener_roles
+
+    def _missing_listener_count(self, reminder: Reminder) -> int:
+        return super()._missing_listener_count(
+            reminder
+        ) + self._native_runtime.missing_count(reminder)
 
     def native_failure_roles(self, reminder_id: str) -> tuple[str, ...]:
         """Return only affected listener roles for an authorized reminder."""
@@ -538,6 +546,7 @@ class NativeReminderManager(ReminderManager):
                 else:
                     occurrence = _new_occurrence(now).updated(
                         status=OccurrenceStatus.DELIVERING,
+                        claimed_at=now,
                         trigger_type=context.get("trigger_type", "home_assistant"),
                         trigger_summary=context.get("description"),
                         triggered_at=now,
@@ -599,6 +608,7 @@ class NativeReminderManager(ReminderManager):
             if not expired:
                 activated = occurrence.updated(
                     status=OccurrenceStatus.DELIVERING,
+                    claimed_at=now,
                     trigger_type=context.get("trigger_type", "home_assistant"),
                     trigger_summary=context.get("description"),
                     triggered_at=now,

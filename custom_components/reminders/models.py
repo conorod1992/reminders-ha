@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time
 from enum import StrEnum
@@ -278,11 +279,17 @@ class Occurrence:
     escalation_history: tuple[EscalationAttempt, ...] = ()
     redelivery_count: int = 0
     retry_delivery: bool = False
+    claimed_at: datetime | None = None
 
     def updated(self, **changes: Any) -> Self:
         """Return an updated immutable occurrence."""
         if self.retry_delivery and "status" in changes:
             changes.setdefault("retry_delivery", False)
+        if (
+            self.claimed_at is not None
+            and changes.get("status", self.status) is not OccurrenceStatus.DELIVERING
+        ):
+            changes["claimed_at"] = None
         return replace(self, **changes)
 
     def can_escalate(self, policy: EscalationPolicy | None) -> bool:
@@ -336,7 +343,9 @@ class Occurrence:
                 _format_datetime(self.triggered_at) if self.triggered_at else None
             ),
             "activation_cause": self.activation_cause,
-            "trigger_context": self.trigger_context,
+            "trigger_context": deepcopy(self.trigger_context)
+            if self.trigger_context is not None
+            else None,
             "context_eligible_at": (
                 _format_datetime(self.context_eligible_at)
                 if self.context_eligible_at
@@ -355,6 +364,11 @@ class Occurrence:
             "escalation_history": [item.to_dict() for item in self.escalation_history],
             "redelivery_count": self.redelivery_count,
             **({"retry_delivery": True} if self.retry_delivery else {}),
+            **(
+                {"claimed_at": _format_datetime(self.claimed_at)}
+                if self.claimed_at
+                else {}
+            ),
         }
 
     @classmethod
@@ -446,6 +460,7 @@ class Occurrence:
             ),
             redelivery_count=int(data.get("redelivery_count", 0)),
             retry_delivery=data.get("retry_delivery") is True,
+            claimed_at=_optional_datetime(data.get("claimed_at")),
         )
 
 
@@ -464,8 +479,10 @@ class TriggerDurationWait:
             "role": self.role,
             "started_at": _format_datetime(self.started_at),
             "cause": self.cause,
-            "context": self.context,
-            "observed_value": self.observed_value,
+            "context": deepcopy(self.context) if self.context is not None else None,
+            "observed_value": deepcopy(self.observed_value)
+            if self.observed_value is not None
+            else None,
         }
 
     @classmethod
@@ -593,7 +610,9 @@ class Reminder:
             "trigger": self.trigger.to_dict() if self.trigger else None,
             "trigger_summary": self.trigger_summary,
             "trigger_description": self.trigger_description,
-            "activation_triggers": [dict(item) for item in self.activation_triggers],
+            "activation_triggers": [
+                deepcopy(item) for item in self.activation_triggers
+            ],
             "repeat_policy": self.repeat_policy.value,
             "fire_if_already_matching": self.fire_if_already_matching,
             "while_awaiting_acknowledgement": (
@@ -621,13 +640,17 @@ class Reminder:
             "cooldown_skip_count": self.cooldown_skip_count,
             "deliver_when": self.deliver_when.to_dict() if self.deliver_when else None,
             "deliver_when_summary": self.deliver_when_summary,
-            "delivery_triggers": [dict(item) for item in self.delivery_triggers],
-            "delivery_conditions": [dict(item) for item in self.delivery_conditions],
+            "delivery_triggers": [deepcopy(item) for item in self.delivery_triggers],
+            "delivery_conditions": [
+                deepcopy(item) for item in self.delivery_conditions
+            ],
             "complete_when": (
                 self.complete_when.to_dict() if self.complete_when else None
             ),
             "complete_when_summary": self.complete_when_summary,
-            "completion_triggers": [dict(item) for item in self.completion_triggers],
+            "completion_triggers": [
+                deepcopy(item) for item in self.completion_triggers
+            ],
             "escalation": self.escalation.to_dict() if self.escalation else None,
             "source": self.source,
             "source_id": self.source_id,

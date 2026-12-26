@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Self
@@ -87,7 +88,7 @@ class TriggerDefinition:
         elif self.type is TriggerType.EVENT:
             data["event_type"] = self.event_type
             if self.event_data:
-                data["event_data"] = self.event_data
+                data["event_data"] = deepcopy(self.event_data)
         elif self.type is TriggerType.NAMED:
             data["trigger_id"] = self.trigger_id
         return data

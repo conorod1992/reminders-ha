@@ -15,6 +15,7 @@ import {
   upcomingSection,
   relativeTime,
   reminderNextStep,
+  scheduledInstantSummary,
   scheduledLocalSummary,
   zonedInputParts,
 } from "./reminders-utils.js";
@@ -66,6 +67,7 @@ class RemindersManagementPanel extends HTMLElement {
     this._searchTimer = undefined;
     this._openMenuIds = undefined;
     const dialog = this.shadowRoot?.querySelector?.("#dialog");
+    this._cancelSchedulePreview(dialog?.querySelector?.("form"));
     if (dialog) dialog._preferencesSession = undefined;
     if (this._unsubscribe) this._unsubscribe();
     this._unsubscribe = undefined;
@@ -736,6 +738,7 @@ class RemindersManagementPanel extends HTMLElement {
     };
     dialog.addEventListener("cancel", onCancel);
     dialog.addEventListener("close", () => {
+      this._cancelSchedulePreview(form);
       dialog.removeEventListener("cancel", onCancel);
     }, { once: true });
     form.onsubmit = (event) => { event.preventDefault(); this._saveReminder(dialog, form, reminder); };
@@ -961,32 +964,87 @@ class RemindersManagementPanel extends HTMLElement {
 
   async _previewRecurrence(form) {
     const host = form.querySelector(".preview");
+    const data = this._recurrenceData(form);
+    const request = JSON.stringify(data);
+    host.dataset.request = request;
+    const current = () => form.isConnected && host.dataset.request === request;
     host.classList.remove("hidden");
     host.textContent = "Loading preview...";
     try {
-      const result = await this._call("preview_recurrence", this._recurrenceData(form));
+      const result = await this._call("preview_recurrence", data);
+      if (!current()) return;
       host.textContent = result.occurrences.length
         ? result.occurrences.map((value) => this._formatDate(value)).join(" · ")
         : "This rule has no future occurrences.";
     } catch (error) {
-      host.textContent = error.message || String(error);
+      if (current()) host.textContent = error.message || String(error);
     }
+  }
+
+  _cancelSchedulePreview(form) {
+    if (!form?._schedulePreview) return;
+    clearTimeout(form._schedulePreview.timer);
+    form._schedulePreview = null;
+  }
+
+  _nextOccurrenceSummary(form, rule) {
+    const key = JSON.stringify(rule);
+    if (form._schedulePreview?.key === key) return form._schedulePreview.text;
+    this._cancelSchedulePreview(form);
+    const preview = { key, text: "check the next occurrence with Home Assistant" };
+    form._schedulePreview = preview;
+    const current = () => form.isConnected && form._schedulePreview === preview;
+    preview.timer = setTimeout(async () => {
+      if (!current()) return;
+      try {
+        const { occurrences } = await this._call("preview_recurrence", { ...rule, limit: 1 });
+        if (!current()) return;
+        preview.text = occurrences.length
+          ? `schedule the next occurrence ${scheduledInstantSummary(occurrences[0], rule.timezone, this._hass.locale?.language)}`
+          : "have no future occurrences with this schedule";
+      } catch {
+        if (!current()) return;
+        preview.text = "need a valid repeat schedule to show the next occurrence";
+      }
+      this._updateBehaviorSummary(form);
+    }, 250);
+    return preview.text;
   }
 
   _updateBehaviorSummary(form) {
     const list = form.querySelector(".behavior-summary ul");
     const triggered = form.elements.activation_type.value === "trigger";
     const recurring = !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true");
+    const original = form._editingReminder;
+    const completeTime = form.elements.date.value && form.elements.time.value;
+    const rule = recurring && completeTime ? this._recurrenceData(form) : null;
+    const changed = rule && this._recurrenceChanged(rule, original?.recurrence);
+    const preview = form.querySelector(".preview");
+    if (preview?.dataset.request && preview.dataset.request !== JSON.stringify(rule)) {
+      delete preview.dataset.request;
+      preview.classList.add("hidden");
+    }
+    if (!changed || original?.paused) this._cancelSchedulePreview(form);
     const lines = [];
     if (triggered) lines.push(`activate when the selected ${form.elements.trigger_type.value.replaceAll("_", " ")} condition happens`);
-    else if (form.elements.date.value && form.elements.time.value) {
+    else if (completeTime) {
       const timezone = recurring ? (form.elements.timezone.value || this._hass.config.time_zone) : this._hass.config.time_zone;
-      const local = scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, this._hass.locale?.language);
-      const exact = !recurring && form._relativeDue;
-      const offset = exact ? new Intl.DateTimeFormat(this._hass.locale?.language, {
-        timeZone: timezone, timeZoneName: "shortOffset",
-      }).formatToParts(new Date(exact)).find((part) => part.type === "timeZoneName")?.value : "";
-      lines.push(`${recurring ? "start the series" : "remind you"} ${local}${offset ? " " + offset : ""}`);
+      const language = this._hass.locale?.language;
+      const unchanged = original && original.activation_type !== "trigger" && (recurring
+        ? !changed
+        : !form._relativeDue && form.elements.date.value === form._initialTimes?.date
+          && form.elements.time.value === form._initialTimes?.time);
+      if (original?.paused) lines.push("stay paused until you resume the series");
+      else if (changed) lines.push(this._nextOccurrenceSummary(form, rule));
+      else if (unchanged && original.status === "waiting_for_context") lines.push("keep the current occurrence while checking its delivery rules");
+      else if (unchanged && (!original.due || original.status !== "pending")) lines.push("keep the current status without scheduling another delivery");
+      else {
+        const instant = unchanged ? original.due : form._relativeDue;
+        const next = instant
+          ? scheduledInstantSummary(instant, timezone, language)
+          : scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, language);
+        lines.push(`schedule the next occurrence ${next}`);
+      }
     } else if (form._editingReminder) lines.push("keep the current status without scheduling another delivery");
     const recipient = form.elements.user_id;
     if (recipient?.selectedOptions.length) {
@@ -994,14 +1052,8 @@ class RemindersManagementPanel extends HTMLElement {
       lines.push(`${transfer ? "transfer this reminder and its history to" : "keep this reminder for"} ${recipient.selectedOptions[0].text}`);
     }
     if (recurring) {
-      if (form._editingReminder?.recurrence) {
-        const selected = this._recurrenceData(form);
-        selected.end_date = form.elements.end_date.value || null;
-        selected.occurrence_count = form.elements.occurrence_count.value
-          ? Number(form.elements.occurrence_count.value) : null;
-        if (this._recurrenceChanged(selected, form._editingReminder.recurrence)) {
-          lines.push("changing the repeat schedule will recalculate the next occurrence; previous history is kept");
-        }
+      if (changed && original?.recurrence) {
+        lines.push("keep previous history when the repeat schedule changes");
       }
       const frequency = form.elements.frequency.value;
       const interval = Number(form.elements.interval.value || 1);
@@ -1082,7 +1134,7 @@ class RemindersManagementPanel extends HTMLElement {
           recurrenceData.occurrence_count = form.elements.occurrence_count.value ? Number(form.elements.occurrence_count.value) : null;
         }
         if (!reminder || this._recurrenceChanged(recurrenceData, reminder.recurrence)) Object.assign(data, recurrenceData);
-      } else if (!reminder || reminder.activation_type === "trigger"
+      } else if (!reminder || reminder.activation_type === "trigger" || form._relativeDue
           || form.elements.date.value !== form._initialTimes?.date
           || form.elements.time.value !== form._initialTimes?.time) {
         data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);

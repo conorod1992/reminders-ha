@@ -2,6 +2,13 @@ name: Home Assistant browser regression
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Manifest version to stage for an unpublished release candidate
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -27,6 +34,13 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Stage the release candidate on the caller's commit
+        if: inputs.release_version != ''
+        env:
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          python scripts/prepare_release.py "$VERSION"
+          python scripts/check_release_version.py
       - name: Start disposable Home Assistant
         run: |
           mkdir -p "$RUNNER_TEMP/reminders-ha/custom_components"
@@ -42,7 +56,7 @@ jobs:
       - name: Install browser tooling
         working-directory: frontend
         run: |
-          npm install --no-save @playwright/test
+          npm ci
           npx playwright install --with-deps chromium
       - name: Exercise real Home Assistant panel
         working-directory: frontend

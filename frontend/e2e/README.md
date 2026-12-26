@@ -3,7 +3,7 @@
 These Playwright checks operate against a **running, authenticated Home Assistant instance with Reminders installed**. PR CI provisions a disposable Home Assistant installation for browser journeys; manual runs can target an authorized test instance. They are not a substitute for verifying mobile notification delivery on a physical device.
 
 1. On a disposable/test HA installation, install this branch of Reminders and open its management panel once in a browser.
-2. From `frontend/`, install the optional test tooling: `npm install --no-save @playwright/test`, then `npx playwright install chromium`.
+2. From `frontend/`, run `npm ci` to install the locked Playwright version, then `npx playwright install chromium`.
 3. Create a Playwright auth-state file for an authorized test account. Store it outside the repository and **never commit it**. For example, use `npx playwright codegen --save-storage=/private/path/ha-auth.json https://YOUR-HA-HOST/`, log in through the opened browser, then close it.
 4. Set `HA_URL` to your HA origin (such as `https://ha.example.test`) and `HA_STORAGE_STATE` to the auth-state file path. Run `npx playwright test -c e2e/playwright.config.mjs` from `frontend/`.
 5. Set `HA_E2E_MUTATE=1` only on a test server where creating, delivering, editing and deleting synthetic reminders is acceptable. On a freshly provisioned `http://localhost:8123` instance, also set `HA_E2E_DISPOSABLE=1` to exercise first-run defaults and preference changes. Keep both switches off on household installations.
@@ -13,6 +13,8 @@ The suite tests live panel loading, view navigation, search, unsaved form cancel
 Also manually check a *real* mobile Companion App notification link, each selected Assist target, a non-admin user's restricted options, an HA restart during a waiting reminder, and multiple outstanding occurrences. Those workflows cannot be certified by mocked JavaScript tests or browser tests without corresponding devices.
 
 ## Validation boundary
+
+The release workflow stages the requested version in each disposable server and waits for every browser job to pass. Publication checks out that same commit and stops if the main branch has moved. Running the browser workflow alone never publishes anything.
 
 The ordinary Node and Python suites cover pure logic and mocked WebSocket/DOM scenarios. The browser CI job supplies a disposable HA server and temporary account. Manual runs use the configuration below. Browser checks do not certify physical device behavior.
 

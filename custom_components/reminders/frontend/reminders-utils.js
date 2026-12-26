@@ -125,6 +125,17 @@ export function scheduledLocalSummary(date, time, timeZone, locale = undefined) 
   return `on ${displayDate} at ${time} (${timeZone})`;
 }
 
+/** Format a known instant, including the offset on repeated local hours. */
+export function scheduledInstantSummary(value, timeZone, locale = undefined) {
+  const date = new Date(value);
+  const parts = zonedInputParts(date, timeZone);
+  const seconds = String(date.getUTCSeconds()).padStart(2, "0");
+  const time = seconds === "00" ? parts.time : `${parts.time}:${seconds}`;
+  const offset = new Intl.DateTimeFormat(locale, {
+    timeZone, timeZoneName: "shortOffset",
+  }).formatToParts(date).find((part) => part.type === "timeZoneName")?.value;
+  return `${scheduledLocalSummary(parts.date, time, timeZone, locale)} ${offset || ""}`.trim();
+}
 
 export function relativeQuickDue(choice, now = Date.now()) {
   if (["10m", "30m", "1h"].includes(choice)) {

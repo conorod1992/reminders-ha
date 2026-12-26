@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from homeassistant.core import CoreState, HomeAssistant
@@ -66,6 +67,7 @@ class ReminderStore(DurableStore[StoredData]):
             STORAGE_KEY,
             minor_version=STORAGE_MINOR_VERSION,
             atomic_writes=True,
+            serialize_in_event_loop=False,
         )
         self._last_requested_data: StoredData | None = None
 
@@ -466,6 +468,55 @@ def _recover_interrupted_escalation(occurrence: Any) -> Any:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class StorageSnapshot:
+    """Pair a committed storage document with its immutable source records."""
+
+    sources: dict[str, Reminder]
+    data: StoredData
+
+
+def prepare_storage(
+    reminders: dict[str, Reminder],
+    users: dict[str, UserPreferences],
+    previous: StorageSnapshot | None,
+) -> StorageSnapshot:
+    """Build a new document without modifying anything held by an earlier save."""
+    if previous is None:
+        return StorageSnapshot(dict(reminders), serialize_storage(reminders, users))
+    records: dict[str, dict[str, Any]] = {}
+    for key, reminder in reminders.items():
+        old = previous.sources.get(key)
+        if old is None:
+            records[key] = reminder.to_dict()
+            continue
+        stored = previous.data["reminders"][key]
+        if reminder is old:
+            records[key] = stored
+            continue
+        # An edit usually changes zero or one rows of a long series. A reused
+        # occurrence ID alone is insufficient because its state can change.
+        rows = {
+            id(item): row
+            for item, row in zip(
+                old.occurrence_history, stored["occurrence_history"], strict=True
+            )
+        }
+        record = reminder.updated(occurrence_history=()).to_dict()
+        record["occurrence_history"] = [
+            rows[id(item)] if id(item) in rows else item.to_dict()
+            for item in reminder.occurrence_history
+        ]
+        records[key] = record
+    return StorageSnapshot(
+        dict(reminders),
+        {
+            "reminders": records,
+            "users": {key: user.to_dict() for key, user in users.items()},
+        },
+    )
+
+
 def serialize_storage(
     reminders: dict[str, Reminder], users: dict[str, UserPreferences]
 ) -> StoredData:
@@ -490,7 +541,7 @@ def _is_cooldown_counter_only_update(
     changed = False
     for reminder_id, before in before_reminders.items():
         after = after_reminders[reminder_id]
-        if before == after:
+        if before is after or before == after:
             continue
         if not isinstance(before, dict) or not isinstance(after, dict):
             return False

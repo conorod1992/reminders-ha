@@ -100,6 +100,15 @@ class NativeAutomationRuntime:
             roles.append("conditions")
         return tuple(roles)
 
+    def missing_count(self, reminder: Reminder) -> int:
+        """Count expected native roles without a matching live subscription."""
+        missing = 0
+        for role, configs in _native_subscriptions(reminder).items():
+            entry = self._trigger_entries.get((reminder.id, role))
+            if entry is None or entry.config_key != _config_key(configs):
+                missing += 1
+        return missing
+
     async def async_sync(self, reminders: Iterable[Reminder]) -> None:
         """Reconcile native trigger listeners and compiled condition checkers."""
         if self._unloaded:
@@ -111,15 +120,8 @@ class NativeAutomationRuntime:
             desired: dict[tuple[str, str], tuple[dict[str, Any], ...]] = {}
             conditions: dict[str, tuple[dict[str, Any], ...]] = {}
             for reminder in reminder_list:
-                if _native_activation_armed(reminder):
-                    desired[(reminder.id, "activation")] = reminder.activation_triggers
-                if (
-                    reminder.delivery_triggers
-                    and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
-                ):
-                    desired[(reminder.id, "delivery")] = reminder.delivery_triggers
-                if reminder.completion_triggers and _native_completion_armed(reminder):
-                    desired[(reminder.id, "completion")] = reminder.completion_triggers
+                for role, configs in _native_subscriptions(reminder).items():
+                    desired[(reminder.id, role)] = configs
                 if reminder.delivery_conditions:
                     conditions[reminder.id] = reminder.delivery_conditions
 
@@ -397,6 +399,21 @@ async def async_validate_native_conditions(
             )
         result.append(dict(item))
     return result
+
+
+def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Use identical role eligibility for listener reconciliation and diagnostics."""
+    roles = {}
+    if _native_activation_armed(reminder):
+        roles["activation"] = reminder.activation_triggers
+    if (
+        reminder.delivery_triggers
+        and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+    ):
+        roles["delivery"] = reminder.delivery_triggers
+    if reminder.completion_triggers and _native_completion_armed(reminder):
+        roles["completion"] = reminder.completion_triggers
+    return roles
 
 
 def _native_activation_armed(reminder: Reminder) -> bool:

@@ -56,6 +56,24 @@ class TriggerRegistry:
         """Return registered HA listeners (named triggers need no listener)."""
         return sum(entry.unsubscribe is not None for entry in self._entries.values())
 
+    def missing_count(self, reminder: Reminder) -> int:
+        """Check each active role, including named triggers with no HA listener."""
+        missing = 0
+        for reference, definition in _subscriptions(reminder):
+            if definition.type is TriggerType.NAMED:
+                missing += reference not in self._named.get(
+                    definition.trigger_id or "", ()
+                )
+                continue
+            entry = self._entries.get(canonical_trigger_key(definition))
+            if (
+                entry is None
+                or entry.unsubscribe is None
+                or reference not in entry.reminder_ids
+            ):
+                missing += 1
+        return missing
+
     def named_ids(self, trigger_id: str) -> frozenset[str]:
         """Return reminder IDs indexed for a canonical named trigger ID."""
         return frozenset(
