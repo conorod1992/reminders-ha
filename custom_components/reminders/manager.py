@@ -1084,7 +1084,6 @@ class ReminderManager:
                     resolved_due=active.scheduled_due,
                     resolved_status=ReminderStatus.SKIPPED,
                     now=now,
-                    after=max(now, active.scheduled_due),
                 ).updated(paused=False, paused_at=None)
             elif active is not None and active.status in {
                 OccurrenceStatus.DELIVERED,
@@ -1166,7 +1165,6 @@ class ReminderManager:
                 resolved_due=active.scheduled_due,
                 resolved_status=ReminderStatus.SKIPPED,
                 now=now,
-                after=active.scheduled_due,
             )
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
@@ -2728,7 +2726,6 @@ class ReminderManager:
                             resolved_due=occurrence.scheduled_due,
                             resolved_status=ReminderStatus.SKIPPED,
                             now=effective_now,
-                            after=effective_now,
                         )
                         missed.append((reminder, skipped))
                     eligible = retained
@@ -2765,7 +2762,6 @@ class ReminderManager:
                             resolved_due=occurrence.scheduled_due,
                             resolved_status=ReminderStatus.SKIPPED,
                             now=effective_now,
-                            after=effective_now,
                         )
                         if reminder.recurrence is not None
                         else reminder.updated(
@@ -3770,7 +3766,6 @@ def _expire_context(
             resolved_due=occurrence.scheduled_due,
             resolved_status=ReminderStatus.EXPIRED,
             now=now,
-            after=max(now, occurrence.scheduled_due),
         )
     else:
         updated = _replace_trigger_duration_wait(
@@ -4562,7 +4557,6 @@ def _resolve_series_occurrence(
         resolved_due=resolved.scheduled_due,
         resolved_status=status,
         now=now,
-        after=max(now, resolved.scheduled_due),
     )
 
 
@@ -4573,13 +4567,14 @@ def _advance_recurring_series(
     resolved_due: datetime,
     resolved_status: ReminderStatus,
     now: datetime,
-    after: datetime,
 ) -> Reminder:
     """Advance one resolved series occurrence without changing its anchored rule."""
     reminder = _replace_trigger_duration_wait(reminder, "deliver_when", None)
     if reminder.recurrence is None:
         raise ReminderValidationError("Reminder is not recurring")
-    next_due = next_due_after(reminder.recurrence, after)
+    # Skipping a long snooze or wait must not queue a missed date. Equally,
+    # resolving a future occurrence early must never generate that date again.
+    next_due = next_due_after(reminder.recurrence, max(now, resolved_due))
     common = {
         "last_occurrence_due": resolved_due,
         "last_occurrence_status": resolved_status,

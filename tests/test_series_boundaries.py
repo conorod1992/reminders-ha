@@ -188,3 +188,34 @@ async def test_new_recurrence_while_paused_has_its_own_first_date(env):
     assert resumed.due == START + MIN
     await env.tick(MIN)
     assert len(env.dispatcher.calls) == 1
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("count", [3, 10])
+async def test_skipping_an_old_date_does_not_schedule_a_past_occurrence(
+    env, waiting, count
+):
+    manager = env.manager
+    task = await manager.async_create_recurring(
+        user_id="u1",
+        title="Daily",
+        recurrence=daily(count),
+        deliver_when={"type": "named", "trigger_id": "job"} if waiting else None,
+    )
+    if not waiting:
+        await manager.async_snooze(task.id, duration=6 * DAY)
+    await env.tick(4 * DAY + 2 * MIN)
+    skipped = await manager.async_skip_next(task.id)
+    assert skipped.last_occurrence_due == START + MIN
+    assert skipped.occurrence_history[0].status is OccurrenceStatus.SKIPPED
+    assert skipped.last_occurrence_status is ReminderStatus.SKIPPED
+    if count == 3:
+        assert skipped.status is ReminderStatus.SKIPPED
+        assert skipped.due is manager.scheduled_for is None
+        assert len(skipped.occurrence_history) == 1
+    else:
+        assert skipped.status is ReminderStatus.PENDING
+        assert skipped.due == manager.scheduled_for == START + 5 * DAY + MIN
+        assert skipped.current_occurrence_number == 6
+    await env.tick(4 * DAY + 3 * MIN)
+    assert not env.dispatcher.calls

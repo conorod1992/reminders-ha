@@ -407,7 +407,6 @@ class NativeReminderManager(ReminderManager):
                     resolved_due=occurrence.scheduled_due,
                     resolved_status=ReminderStatus.SKIPPED,
                     now=now,
-                    after=max(now, occurrence.scheduled_due),
                 )
             else:
                 updated = reminder.updated(
