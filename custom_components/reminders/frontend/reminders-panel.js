@@ -45,7 +45,24 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   set hass(value) {
+    const previous = this._hass?.user;
+    const switched = previous && value?.user && (
+      previous.id !== value.user.id || previous.is_admin !== value.user.is_admin
+    );
+    if (switched) {
+      this._stopPanel();
+      this._items = [];
+      this._history = [];
+      this._users = [];
+      this._scope = "mine";
+      this._selectedUser = this._query = "";
+      this._preferences = this._linkedReminder = null;
+      this._historyTotal = this._listTotal = 0;
+      this._loadedFilterKey = this._filtersKey = undefined;
+      this._lastListAnnouncement = undefined;
+    }
     this._hass = value;
+    if (switched && this.isConnected) this._renderShell();
     for (const picker of this.shadowRoot?.querySelectorAll("ha-entity-picker") || []) picker.hass = value;
     if (this.isConnected && !this._started) this._start();
   }
@@ -60,6 +77,10 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._stopPanel();
+  }
+
+  _stopPanel() {
     // The browser captures lifecycle callbacks when the element is defined.
     // Delegate so the startup module can retire its in-flight work as well.
     this._disconnectStartup?.();
@@ -137,6 +158,7 @@ class RemindersManagementPanel extends HTMLElement {
         :is(button,input,select,textarea,summary):focus-visible{outline:3px solid var(--primary-color);outline-offset:3px}
         @media(max-width:420px){.page{padding:12px}.dialog{padding:14px}.top{align-items:stretch}.top h1{width:100%}.top button{flex:1 1 auto}.dialog-actions button{flex:1 1 100%}.card{padding:12px}.actions button{min-height:40px}}
         @media(max-width:720px){.page{padding:16px}.card{grid-template-columns:1fr;gap:8px}.actions{justify-content:flex-start;border-top:1px solid var(--divider-color);padding-top:8px}.fieldrow{grid-template-columns:1fr}.toolbar,.scope{width:100%}.scope select{flex:1}}
+        .preferences-pending{display:none!important}
       </style>
       <main class="page">
         <div class="top"><h1>Reminders</h1><button id="prefs" class="secondary">Preferences</button><button id="add">+ Add reminder</button></div>
@@ -186,10 +208,9 @@ class RemindersManagementPanel extends HTMLElement {
     search.value = this._query;
     search.oninput = () => {
       clearTimeout(this._searchTimer);
-      const query = search.value.trim();
+      this._query = search.value.trim();
       this._searchTimer = setTimeout(() => {
         this._searchTimer = undefined;
-        this._query = query;
         this._load();
       }, 250);
     };
@@ -228,6 +249,10 @@ class RemindersManagementPanel extends HTMLElement {
     }
     host.replaceChildren();
     if (this._loading) { host.innerHTML = '<div class="loading">Loading...</div>'; return; }
+    if (this._pageFailed) {
+      if (this._started) host.append(this._action("Try again", () => this._load(), "secondary"));
+      return;
+    }
     const values = this._view === "history" ? this._history : this._items;
     if (this._linkedReminder) {
       const heading = document.createElement("div");
@@ -1278,7 +1303,11 @@ class RemindersManagementPanel extends HTMLElement {
     const preferenceSession = Symbol();
     dialog._preferencesSession = preferenceSession;
     dialog.addEventListener?.("close", () => {
-      if (dialog._preferencesSession === preferenceSession) dialog._preferencesSession = undefined;
+      if (!dialog.open && dialog._preferencesSession === preferenceSession) {
+        dialog._preferencesSession = undefined;
+        dialog._preferencesOwner = null;
+        dialog._deliveryTest = undefined;
+      }
     }, { once: true });
     let preferenceRequest = 0;
     const load = async (userId) => {
@@ -1286,6 +1315,11 @@ class RemindersManagementPanel extends HTMLElement {
       const request = ++preferenceRequest;
       dialog._preferencesOwner = null;
       dialog._originalPreferences = null;
+      dialog._deliveryTest = undefined;
+      dialog.querySelector(".test-result").textContent = "";
+      dialog.querySelector(".action-error")?.remove?.();
+      const fields = dialog.querySelectorAll(".form > :not(#preference-user):not(.test-result)");
+      for (const field of fields) field.classList.add("preferences-pending");
       if (firstRun) dialog.querySelector(".cancel").disabled = true;
       for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = true;
       try {
@@ -1294,6 +1328,7 @@ class RemindersManagementPanel extends HTMLElement {
         this._populatePreferences(dialog, prefs);
         dialog._originalPreferences = prefs;
         dialog._preferencesOwner = userId;
+        for (const field of fields) field.classList.remove("preferences-pending");
         if (firstRun) dialog.querySelector(".cancel").disabled = false;
         for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = false;
       } catch (error) { if (request === preferenceRequest && dialog._preferencesSession === preferenceSession && dialog.open) this._dialogError(dialog, error); }
@@ -1358,11 +1393,15 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   async _savePreferences(dialog, target, useDefaults = false) {
-    if (dialog._preferencesOwner !== target || dialog._preferencesSaving) return false;
     const session = dialog._preferencesSession;
+    if (!session || dialog._preferencesOwner !== target || dialog._preferencesSaving === session) return false;
     const original = dialog._originalPreferences;
-    const current = () => dialog._preferencesSession === session && dialog._preferencesOwner === target;
-    dialog._preferencesSaving = true;
+    const current = () => dialog.open !== false && dialog._preferencesSession === session
+      && dialog._preferencesOwner === target;
+    dialog._preferencesSaving = session;
+    const controls = dialog.querySelectorAll?.("#preference-user select, .save, .cancel, [data-test]") || [];
+    for (const control of controls) control.disabled = true;
+    dialog._deliveryTest = undefined;
     try {
       const payload = useDefaults
         ? { user_id: target, ...original.default_delivery_policy, configured: true }
@@ -1381,11 +1420,19 @@ class RemindersManagementPanel extends HTMLElement {
       if (host) { host.className = "test-result hint"; host.textContent = error.message || String(error); }
       else this._showError(error);
       return false;
-    } finally { dialog._preferencesSaving = false; }
+    } finally {
+      if (dialog._preferencesSaving === session) {
+        dialog._preferencesSaving = undefined;
+        for (const control of controls) control.disabled = false;
+      }
+    }
   }
 
   async _testDelivery(dialog, target, channel) {
     if (dialog._preferencesOwner !== target) return;
+    const request = Symbol();
+    dialog._deliveryTest = request;
+    const current = () => dialog._deliveryTest === request && dialog._preferencesOwner === target;
     const values = this._preferencesPayload(dialog, target);
     const payload = {
       user_id: target,
@@ -1397,6 +1444,7 @@ class RemindersManagementPanel extends HTMLElement {
     const resultHost = dialog.querySelector(".test-result"); resultHost.textContent = "Sending test...";
     try {
       const result = await this._call("test_delivery", payload);
+      if (!current()) return;
       const succeeded = result.succeeded_channels || [];
       const failed = result.failed_channels || [];
       resultHost.className = failed.length ? "test-result hint" : "test-result success";
@@ -1405,7 +1453,11 @@ class RemindersManagementPanel extends HTMLElement {
         failed.length ? `Failed: ${failed.join(", ")}` : "",
         !succeeded.length && !failed.length ? "No delivery channels were attempted." : "",
       ].filter(Boolean).join(" · ");
-    } catch (error) { resultHost.className = "test-result hint"; resultHost.textContent = error.message || String(error); }
+    } catch (error) {
+      if (!current()) return;
+      resultHost.className = "test-result hint";
+      resultHost.textContent = error.message || String(error);
+    }
   }
 
   _userSelect(selected) {

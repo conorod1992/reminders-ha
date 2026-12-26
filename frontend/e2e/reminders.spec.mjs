@@ -51,6 +51,8 @@ test("notification deep-link rejects non-existent reminder without leaking a car
   await page.goto("/reminders?reminder_id=pr4-nonexistent-identifier");
   const panel = page.locator("reminders-management-panel");
   await expect(panel).toBeVisible();
+  await expect(panel.locator("#list .loading")).toHaveCount(0);
+  await expect(panel.locator("#error")).toBeEmpty();
   await expect(panel.getByText("Opened from notification")).toHaveCount(0);
 });
 
@@ -116,7 +118,10 @@ test("non-admin cannot view a different user's reminder via deep link", async ({
       encodeURIComponent(process.env.HA_OTHER_USER_REMINDER_ID));
     const panel = page.locator("reminders-management-panel");
     await expect(panel).toBeVisible();
+    await expect(panel.locator("#list .loading")).toHaveCount(0);
+    await expect(panel.locator("#error")).toBeEmpty();
     await expect(panel.getByText("Opened from notification")).toHaveCount(0);
+    await expect(panel.getByText("Private administrator sentinel")).toHaveCount(0);
   } finally {
     await context.close();
   }
@@ -389,4 +394,86 @@ test("real element disconnect invalidates a late response and cleans up subscrip
     return { requests, subscriptions, released, days };
   });
   expect(observed).toEqual({ requests: 2, subscriptions: 1, released: 1, days: 90 });
+});
+
+
+test("switching tabs during a search sends the typed query on the first request", async ({ page }) => {
+  const panel = await openReminders(page);
+  const query = await panel.evaluate((element) => {
+    const root = element.shadowRoot;
+    const search = root.querySelector('input[type="search"]');
+    const original = element._call.bind(element);
+    const received = Promise.withResolvers();
+    element._call = (action, data) => {
+      if (action === "history") {
+        element._call = original;
+        received.resolve(data.query ?? null);
+      }
+      return original(action, data);
+    };
+    search.value = "current search";
+    search.dispatchEvent(new Event("input"));
+    root.querySelector('[data-view="history"]').click();
+    return received.promise;
+  });
+  expect(query).toBe("current search");
+  await expect(panel.locator('input[type="search"]')).toHaveValue("current search");
+});
+
+test.describe("account changes in a disposable panel", () => {
+  test.skip(process.env.HA_E2E_DISPOSABLE !== "1" || !process.env.HA_OTHER_USER_REMINDER_ID,
+    "Requires both disposable users.");
+
+  test("a failed scope change clears the old cards until a successful retry", async ({ page }) => {
+    const panel = await openReminders(page);
+    const sentinel = panel.getByText("Private administrator sentinel");
+    await expect(sentinel).toBeVisible();
+    await panel.evaluate((element) => {
+      const original = element._call.bind(element);
+      element._call = (action, data) => {
+        if (action === "list" && data.scope === "user") {
+          element._call = original;
+          return Promise.reject(new Error("Test scope change failed"));
+        }
+        return original(action, data);
+      };
+    });
+    await panel.locator(".scope select").first().selectOption("user");
+    await expect(panel.locator("#error")).toContainText("Test scope change failed");
+    await expect(sentinel).toHaveCount(0);
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await expect(panel.locator("#list .loading")).toHaveCount(0);
+    await expect(panel.locator("#error")).toBeEmpty();
+    await panel.locator(".scope select").first().selectOption("mine");
+    await expect(sentinel).toBeVisible();
+  });
+
+  test("changing preferences owner drops an earlier delivery result and hides stale fields", async ({ page }) => {
+    const panel = await openReminders(page);
+    await panel.evaluate(async (element) => {
+      await element._openPreferences(false);
+      const original = element._call.bind(element);
+      const delivery = Promise.withResolvers();
+      const preferences = Promise.withResolvers();
+      element._call = (action, data) => {
+        if (action === "test_delivery") return delivery.promise;
+        if (action === "get_preferences") return preferences.promise.then(() => original(action, data));
+        return original(action, data);
+      };
+      element.finishTest = () => delivery.resolve({ succeeded_channels: ["phone"] });
+      element.finishPreferences = () => preferences.resolve();
+    });
+    const dialog = panel.locator("dialog");
+    await dialog.getByRole("button", { name: "Test phone" }).click();
+    await expect(dialog.locator(".test-result")).toContainText("Sending test");
+    await dialog.locator("#preference-user select").selectOption({ label: "Review ordinary user" });
+    await expect(dialog.locator(".channels")).not.toBeVisible();
+    await expect(dialog.locator(".save")).toBeDisabled();
+    await panel.evaluate((element) => element.finishPreferences());
+    await expect(dialog.locator(".save")).toBeEnabled();
+    await panel.evaluate((element) => element.finishTest());
+    await expect(dialog.locator(".test-result")).toBeEmpty();
+    await expect(dialog.locator(".channels")).toBeVisible();
+    await dialog.locator(".cancel").click();
+  });
 });

@@ -16,6 +16,13 @@ if (proto && !proto.__frontendPolishInstalled) {
   const originalHistoryCard = proto._historyCard;
 
   proto._load = async function (options = {}) {
+    // A view change, live update or Load more can arrive during debounce.
+    // Use the latest query from page one and retire the redundant callback.
+    if (this._searchTimer) {
+      clearTimeout(this._searchTimer);
+      this._searchTimer = undefined;
+      options = {};
+    }
     const historyView = this._view === "history";
     const appendHistory = historyView && options?.appendHistory === true;
     const appendList = !historyView && options?.appendList === true;
@@ -130,10 +137,24 @@ if (proto && !proto.__frontendPolishInstalled) {
         this._lastAnnouncementFilter = filterKey;
       }
       this._loadedFilterKey = filterKey;
+      this._pageFailed = false;
       this._clearError();
       return true;
     } catch (error) {
       if (requestId !== this._loadRequestId) return true;
+      // Only an append can safely retain the page that was already shown.
+      // A new query may use a different account, scope or permission set.
+      if (!appendHistory && !appendList) {
+        this._items = [];
+        this._history = [];
+        this._listTotal = this._historyTotal = 0;
+        this._linkedReminder = null;
+        this._loadedFilterKey = undefined;
+        this._lastListAnnouncement = undefined;
+        this._pageFailed = true;
+        const status = this.shadowRoot?.querySelector("#list-status");
+        if (status) status.textContent = "";
+      }
       this._showError(error);
       return false;
     } finally {

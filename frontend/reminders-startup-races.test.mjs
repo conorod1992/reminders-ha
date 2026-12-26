@@ -106,3 +106,84 @@ test("stale startup cannot replace the new connection on reconnect", async () =>
   assert.equal(panel._startupInFlight, false);
   assert.equal(panel._preferences.configured, true);
 });
+
+
+test("initial snapshot includes changes made while the subscription starts", async () => {
+  const panel = panelFixture();
+  let active = false;
+  panel._hass.connection.subscribeMessage = async () => {
+    active = true;
+    return () => { active = false; };
+  };
+  panel._load = async () => { panel._items = active ? [{ id: "latest" }] : []; return true; };
+  await panel._start();
+  assert.deepEqual(panel._items, [{ id: "latest" }]);
+  panel.disconnectedCallback();
+  assert.equal(active, false);
+});
+
+test("a failed initial snapshot releases its subscription before retry", async () => {
+  const panel = panelFixture();
+  let active = 0;
+  panel._hass.connection.subscribeMessage = async () => { active++; return () => { active--; }; };
+  panel._load = async () => false;
+  await panel._start();
+  assert.equal(active, 0);
+  assert.equal(panel._started, false);
+  panel._load = async () => true;
+  await panel._start();
+  assert.equal(active, 1);
+  panel.disconnectedCallback();
+  assert.equal(active, 0);
+});
+
+test("switching accounts retires old data, callbacks and administrator scope", async () => {
+  const panel = panelFixture();
+  let releases = 0, oldChanged, loads = 0;
+  panel._hass.user = { id: "admin", is_admin: true };
+  panel._hass.connection.subscribeMessage = async (cb) => {
+    oldChanged = cb;
+    return () => { releases++; };
+  };
+  panel._call = async (command) => command === "users"
+    ? { users: [{ id: "private" }] } : { preferences: { configured: true } };
+  panel._load = async () => { loads++; return true; };
+  panel._renderShell = () => {};
+  await panel._start();
+  panel._scope = "user";
+  panel._selectedUser = "private";
+  panel._items = panel._history = [{ id: "private" }];
+  panel._linkedReminder = { id: "private" };
+  panel._query = "private";
+  const ready = deferred();
+  panel.hass = {
+    user: { id: "ordinary", is_admin: false },
+    connection: { subscribeMessage: async () => { ready.resolve(); return () => { releases++; }; } },
+  };
+  assert.equal(releases, 1);
+  assert.deepEqual(panel._items, []);
+  assert.deepEqual(panel._history, []);
+  assert.deepEqual(panel._users, []);
+  assert.equal(panel._linkedReminder, null);
+  assert.equal(panel._query, "");
+  assert.equal(panel._scope, "mine");
+  assert.equal(panel._selectedUser, "");
+  await ready.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  oldChanged();
+  assert.equal(loads, 2);
+  panel.disconnectedCallback();
+  assert.equal(releases, 2);
+});
+
+test("first-run preferences cannot replace an open reminder draft", async () => {
+  const panel = panelFixture();
+  let opened = 0;
+  const dialog = { open: true, addEventListener() {} };
+  panel.shadowRoot.querySelector = (selector) => selector === "#dialog" ? dialog : null;
+  panel._call = async () => ({ preferences: { configured: false } });
+  panel._openPreferences = () => { opened++; };
+  await panel._start();
+  assert.equal(opened, 0);
+  panel.disconnectedCallback();
+});

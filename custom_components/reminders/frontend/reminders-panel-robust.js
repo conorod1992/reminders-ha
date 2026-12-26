@@ -38,14 +38,8 @@ if (proto && !proto.__robustStartupInstalled) {
       if (!current()) return;
       this._preferences = preferences.preferences;
 
-      this._startupPhase = true;
-      const loaded = await this._load();
-      if (!current()) return;
-      this._startupPhase = false;
-      if (loaded === false || this._startupLoadError) {
-        throw this._startupLoadError || new Error("Reminders could not be loaded.");
-      }
-
+      // Subscribe before taking the snapshot. Changes made while the server
+      // installs the subscription are then included in the initial response.
       const unsubscribe = await this._hass.connection.subscribeMessage(
         () => { if (current()) this._load(); },
         { type: "reminders/subscribe" },
@@ -55,9 +49,23 @@ if (proto && !proto.__robustStartupInstalled) {
         return;
       }
       this._unsubscribe = unsubscribe;
+      this._startupPhase = true;
+      const loaded = await this._load();
+      if (!current()) return;
+      this._startupPhase = false;
+      if (loaded === false || this._startupLoadError) {
+        throw this._startupLoadError || new Error("Reminders could not be loaded.");
+      }
       this._startupRetryAttempt = 0;
       _removeRetryUi(this);
-      if (!this._preferences.configured) this._openPreferences(true);
+      if (!this._preferences.configured) {
+        const dialog = this.shadowRoot?.querySelector("#dialog");
+        const setup = () => {
+          if (current() && !dialog?.open && !this._preferences.configured) this._openPreferences(true);
+        };
+        if (dialog?.open) dialog.addEventListener("close", setup, { once: true });
+        else setup();
+      }
     } catch (error) {
       if (!current()) return;
       this._startupPhase = false;

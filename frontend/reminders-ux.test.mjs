@@ -259,3 +259,39 @@ test("a stale recurrence preview cannot overwrite a newer schedule or a closed f
   await final;
   assert.equal(renders.length, 1);
 });
+
+
+test("a late test result cannot appear under a different recipient", async () => {
+  const panel = new Panel();
+  panel._preferencesPayload = () => ({ channels: ["phone"] });
+  const reply = Promise.withResolvers();
+  panel._call = () => reply.promise;
+  const host = { textContent: "", className: "" };
+  const dialog = { _preferencesOwner: "first", querySelector: () => host };
+  const pending = panel._testDelivery(dialog, "first", "phone");
+  dialog._preferencesOwner = "second";
+  host.textContent = "";
+  reply.resolve({ succeeded_channels: ["phone"] });
+  await pending;
+  assert.equal(host.textContent, "");
+});
+
+test("reopening preferences while a previous save is pending isolates both saves", async () => {
+  const panel = new Panel();
+  panel._hass = { user: { id: "u" } };
+  panel._preferencesPayload = () => ({ channels: ["phone"] });
+  const calls = [];
+  panel._call = () => { const reply = Promise.withResolvers(); calls.push(reply); return reply.promise; };
+  const dialog = { _preferencesOwner: "u", _preferencesSession: Symbol(), querySelector: () => null };
+  const first = panel._savePreferences(dialog, "u");
+  dialog._preferencesSession = Symbol();
+  const second = panel._savePreferences(dialog, "u");
+  assert.equal(calls.length, 2);
+  calls[0].resolve({ preferences: { name: "old" } });
+  assert.equal(await first, false);
+  assert.equal(await panel._savePreferences(dialog, "u"), false);
+  assert.equal(calls.length, 2);
+  calls[1].resolve({ preferences: { name: "current" } });
+  assert.equal(await second, true);
+  assert.equal(panel._preferences.name, "current");
+});
