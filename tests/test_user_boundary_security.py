@@ -328,3 +328,28 @@ async def test_revoked_entire_target_group_removes_only_that_channel() -> None:
     )
     assert permitted.channels == ("phone", "persistent_notification")
     assert denied == ("voice",)
+
+
+@pytest.mark.parametrize("admin", [False, True])
+async def test_inactive_owners_cannot_use_former_entity_or_service_access(admin):
+    owner = user("u1", admin=admin, read={"sensor.parcel"}, control={"notify.phone"})
+    owner.is_active = False
+    hass = hass_with(owner)
+    trigger = TriggerDefinition.from_dict(
+        {"type": "state", "entity_id": "sensor.parcel", "to": "home"}
+    )
+    with pytest.raises(ReminderPermissionError):
+        await async_validate_trigger_permission(hass, "u1", trigger)
+    permitted, denied = await async_filter_delivery_policy_permissions(
+        hass,
+        "u1",
+        DeliveryPolicy(
+            ("phone", "persistent_notification"),
+            notify_targets=("notify.phone",),
+            mobile_app_services=("notify.mobile_app_phone",) if admin else (),
+        ),
+    )
+    assert permitted.channels == ("persistent_notification",)
+    assert not permitted.notify_targets
+    assert not permitted.mobile_app_services
+    assert denied == ("phone",)

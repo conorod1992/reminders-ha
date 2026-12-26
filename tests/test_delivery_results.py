@@ -1,17 +1,22 @@
 """Recovery of known provider outcomes when the result write fails."""
 
 from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.models import (
+    DeliveryPolicy,
     EscalationPolicy,
     OccurrenceStatus,
     ReminderStatus,
+    TriggerRepeatPolicy,
 )
 from tests.test_scheduler_reliability import DAY, MIN, REQUIRED, START, daily
 from tests.test_scheduler_reliability import env as env
+from tests.test_user_boundary_security import user
 
 RETRY = timedelta(seconds=5)
 
@@ -224,3 +229,126 @@ async def test_unavailable_store_still_allows_unload_and_rejects_late_edits(
     with pytest.raises(ReminderValidationError, match="unloaded"):
         await manager.async_create(user_id="u1", title="Stale", due=START + DAY)
     assert list(manager._store.data["reminders"]) == [task.id]
+
+
+@pytest.mark.parametrize("kind", ["timed", "named", "gate"])
+@pytest.mark.parametrize("recovery", ["allowed", "denied", "deleted"])
+async def test_failed_access_check_retries_only_the_unsent_claim(env, kind, recovery):
+    manager = env.manager
+    named = {"type": "named", "trigger_id": "job"}
+    options = dict(
+        user_id="u1",
+        title="Parcel",
+        delivery_policy=DeliveryPolicy(("phone",), notify_targets=("notify.parcel",)),
+    )
+    if kind == "named":
+        task = await manager.async_create_triggered(**options, trigger=named)
+    else:
+        task = await manager.async_create(
+            **options,
+            due=START + MIN,
+            deliver_when=named if kind == "gate" else None,
+        )
+    owner = user("u1", control={"notify.parcel"})
+    calls = 0
+
+    async def lookup(user_id):
+        nonlocal calls
+        if manager._reminders[task.id].status is ReminderStatus.DELIVERING:
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError("Lookup unavailable")
+        return owner
+
+    manager._hass.auth = SimpleNamespace(async_get_user=lookup)
+    if kind == "timed":
+        with pytest.raises(RuntimeError, match="Lookup unavailable"):
+            await env.tick(MIN)
+    else:
+        if kind == "gate":
+            await env.tick(MIN)
+        result = await manager.async_fire_named_trigger("job", user_id="u1")
+        assert result["failed"] == 1
+    assert not env.dispatcher.calls
+    claim = await manager.async_get(task.id)
+    assert claim.status is ReminderStatus.DELIVERING
+    assert manager.scheduled_for == env.clock.now + RETRY
+    other = await manager.async_create(
+        user_id="u1", title="Other", due=env.clock.now + timedelta(seconds=2)
+    )
+    await env.tick(other.due - START)
+    assert calls == 1
+    assert [r.id for r, _ in env.dispatcher.calls] == [other.id]
+    with pytest.raises(RuntimeError, match="Lookup unavailable"):
+        await env.tick(manager.scheduled_for - START)
+    assert manager.scheduled_for > env.clock.now
+    if recovery == "denied":
+        owner.permissions.control.clear()
+    elif recovery == "deleted":
+        await manager.async_delete(task.id)
+    await env.tick(manager.scheduled_for - START)
+    assert manager.scheduled_for is None
+    assert manager.scheduler_health()["outstanding_claim_count"] == 0
+    assert [r.id for r, _ in env.dispatcher.calls[1:]] == (
+        [task.id] if recovery == "allowed" else []
+    )
+    if recovery != "deleted":
+        current = await manager.async_get(task.id)
+        assert current.current_occurrence_id == claim.current_occurrence_id
+        assert current.occurrence_history[0].status is (
+            OccurrenceStatus.FAILED
+            if recovery == "denied"
+            else OccurrenceStatus.DELIVERED
+        )
+
+
+async def test_active_provider_send_still_blocks_deletion(env):
+    manager = env.manager
+    task = await manager.async_create(user_id="u1", title="Parcel", due=START + MIN)
+    send = env.dispatcher.async_deliver
+
+    async def sending(*args):
+        with pytest.raises(ReminderValidationError, match="being delivered"):
+            await manager.async_delete(task.id)
+        return await send(*args)
+
+    env.dispatcher.async_deliver = sending
+    await env.tick(MIN)
+    assert (await manager.async_get(task.id)).status is ReminderStatus.DELIVERED
+
+
+async def test_old_access_retry_cannot_send_a_new_activation_twice(env, monkeypatch):
+    manager = env.manager
+    task = await manager.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger={"type": "named", "trigger_id": "job"},
+        complete_when={"type": "named", "trigger_id": "done"},
+        repeat_policy=TriggerRepeatPolicy.EVERY_TRIGGER,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "custom_components.reminders.manager.async_filter_delivery_policy_permissions",
+            AsyncMock(side_effect=RuntimeError("Lookup failed")),
+        )
+        result = await manager.async_fire_named_trigger("job", user_id="u1")
+        assert result["failed"] == 1
+    await manager.async_fire_named_trigger("done", user_id="u1")
+    send = env.dispatcher.async_deliver
+
+    async def send_during_old_retry(*args):
+        env.dispatcher.async_deliver = send
+        await env.tick(RETRY)
+        return await send(*args)
+
+    env.dispatcher.async_deliver = send_during_old_retry
+    result = await manager.async_fire_named_trigger("job", user_id="u1")
+    assert result["activated"] == 1
+    current = await manager.async_get(task.id)
+    assert [row.status for row in current.occurrence_history] == [
+        OccurrenceStatus.COMPLETED,
+        OccurrenceStatus.DELIVERED,
+    ]
+    assert [r.current_occurrence_id for r, _ in env.dispatcher.calls] == [
+        current.current_occurrence_id
+    ]

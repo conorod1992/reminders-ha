@@ -567,7 +567,7 @@ class NativeReminderManager(ReminderManager):
                     await self._async_persist_state(candidate, self._users)
                     outcome = "activated"
         if outcome == "activated":
-            await self._async_deliver_claimed(reminder_id, now)
+            await self._async_deliver_claimed(reminder_id, now, occurrence.id)
         if owner is not None:
             self._notify_changed({owner})
         return outcome
@@ -629,7 +629,7 @@ class NativeReminderManager(ReminderManager):
         if expired:
             await self._async_process_occurrence_expiry(now)
             return "expired"
-        await self._async_deliver_claimed(reminder_id, now)
+        await self._async_deliver_claimed(reminder_id, now, activated.id)
         return "activated"
 
     async def async_complete_native(
