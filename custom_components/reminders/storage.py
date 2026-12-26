@@ -9,6 +9,7 @@ from typing import Any, TypedDict
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import SAVE_DELAY, STORAGE_KEY, STORAGE_MINOR_VERSION, STORAGE_VERSION
 from .models import (
@@ -17,6 +18,7 @@ from .models import (
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
+    TriggerRepeatPolicy,
     UserPreferences,
 )
 
@@ -269,6 +271,7 @@ def deserialize_storage(
             reminder = Reminder.from_dict(raw)
             if reminder.id != reminder_id:
                 raise ValueError("Reminder ID does not match storage key")
+            reminder = _repair_lifecycle_state(reminder)
             interrupted_delivery = reminder.status is ReminderStatus.DELIVERING
             recovered_history = tuple(
                 _recover_occurrence_state(reminder, occurrence)
@@ -321,6 +324,60 @@ def deserialize_storage(
     return reminders, users
 
 
+def _repair_lifecycle_state(reminder: Reminder) -> Reminder:
+    """Reconcile states written by earlier rule edits and final dismissals."""
+    if (
+        reminder.activation_type is ActivationType.TRIGGER
+        and reminder.repeat_policy is TriggerRepeatPolicy.ONCE
+        and reminder.status is ReminderStatus.WAITING_FOR_TRIGGER
+        and reminder.current_occurrence_id is None
+        and reminder.last_triggered_at is not None
+    ):
+        return reminder.updated(last_triggered_at=None)
+    if reminder.activation_type is not ActivationType.TIME or reminder.paused:
+        return reminder
+    active = next(
+        (
+            item
+            for item in reversed(reminder.occurrence_history)
+            if item.id == reminder.current_occurrence_id
+        ),
+        None,
+    )
+    if active is None:
+        return reminder
+    if (
+        reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+        and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT
+        and not reminder.delivery_triggers
+        and reminder.deliver_when is None
+        and (active.expires_at is None or active.expires_at > dt_util.utcnow())
+    ):
+        # A listener was removed without re-queuing the scheduled occurrence.
+        # Expired waits must instead reach the normal expiry processor.
+        return reminder.updated(status=ReminderStatus.PENDING, due=active.due)
+    if (
+        reminder.recurrence is not None
+        and reminder.last_occurrence_due == active.scheduled_due
+        and reminder.status
+        in {
+            ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+            ReminderStatus.ACKNOWLEDGED,
+            ReminderStatus.DELIVERED,
+        }
+        and active.status
+        in {
+            OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
+            OccurrenceStatus.COMPLETED,
+            OccurrenceStatus.ACKNOWLEDGED,
+        }
+        and reminder.status.value != active.status.value
+    ):
+        status = ReminderStatus(active.status.value)
+        return reminder.updated(status=status, last_occurrence_status=status)
+    return reminder
+
+
 def _recover_occurrence_state(reminder: Reminder, occurrence: Occurrence) -> Occurrence:
     """Recover interrupted work and stale context waits from durable history."""
     if (
@@ -330,7 +387,15 @@ def _recover_occurrence_state(reminder: Reminder, occurrence: Occurrence) -> Occ
     ):
         occurrence = occurrence.updated(next_escalation_at=None)
     if occurrence.status is OccurrenceStatus.DELIVERING:
-        return occurrence.updated(status=OccurrenceStatus.SCHEDULED)
+        # A committed first delivery already passed its event and condition
+        # gates. Preserve the release even if another write precedes retry.
+        return occurrence.updated(
+            status=OccurrenceStatus.SCHEDULED,
+            retry_delivery=(
+                reminder.status is ReminderStatus.DELIVERING
+                and reminder.current_occurrence_id == occurrence.id
+            ),
+        )
     if (
         occurrence.status is OccurrenceStatus.WAITING_FOR_CONTEXT
         and occurrence.id == reminder.current_occurrence_id

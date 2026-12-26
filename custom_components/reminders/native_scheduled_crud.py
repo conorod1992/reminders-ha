@@ -213,7 +213,9 @@ async def async_update_native_scheduled(
             if active and active.status is OccurrenceStatus.SCHEDULED:
                 history = _replace_occurrence(
                     history,
-                    active.updated(scheduled_due=new_due, due=new_due),
+                    active.updated(
+                        scheduled_due=new_due, due=new_due, retry_delivery=False
+                    ),
                 )
             else:
                 new_occurrence = _new_occurrence(new_due)

@@ -277,9 +277,12 @@ class Occurrence:
     escalation_attempt_count: int = 0
     escalation_history: tuple[EscalationAttempt, ...] = ()
     redelivery_count: int = 0
+    retry_delivery: bool = False
 
     def updated(self, **changes: Any) -> Self:
         """Return an updated immutable occurrence."""
+        if self.retry_delivery and "status" in changes:
+            changes.setdefault("retry_delivery", False)
         return replace(self, **changes)
 
     def can_escalate(self, policy: EscalationPolicy | None) -> bool:
@@ -351,6 +354,7 @@ class Occurrence:
             "escalation_attempt_count": self.escalation_attempt_count,
             "escalation_history": [item.to_dict() for item in self.escalation_history],
             "redelivery_count": self.redelivery_count,
+            **({"retry_delivery": True} if self.retry_delivery else {}),
         }
 
     @classmethod
@@ -441,6 +445,7 @@ class Occurrence:
                 for item in data.get("escalation_history", [])
             ),
             redelivery_count=int(data.get("redelivery_count", 0)),
+            retry_delivery=data.get("retry_delivery") is True,
         )
 
 

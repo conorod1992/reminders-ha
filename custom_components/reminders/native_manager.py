@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import Context
@@ -19,12 +19,13 @@ from .manager import (
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
+    _resolve_series_occurrence,
+    _retrying_delivery,
     _sanitise_trigger_context,
     _trigger_waiting_status,
 )
 from .models import (
     ActivationType,
-    MissedOccurrencePolicy,
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
@@ -33,7 +34,6 @@ from .models import (
     WhileAwaitingAcknowledgement,
 )
 from .native_automation import NativeAutomationRuntime
-from .recurrence import next_due_after, occurrence_number
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -207,6 +207,10 @@ class NativeReminderManager(ReminderManager):
                 raise ReminderValidationError(
                     "Time reminders cannot contain activation triggers"
                 )
+            if current.activation_type is ActivationType.TRIGGER and delivery:
+                raise ReminderValidationError(
+                    "Delivery triggers require a time-based reminder"
+                )
             if (
                 current.activation_type is ActivationType.TRIGGER
                 and current.trigger is None
@@ -215,70 +219,95 @@ class NativeReminderManager(ReminderManager):
                 raise ReminderValidationError(
                     "Triggered reminder requires at least one activation trigger"
                 )
-            updated = current.updated(**values, updated_at=dt_util.utcnow())
+            now = dt_util.utcnow()
+            updated = current.updated(**values, updated_at=now)
+            if (
+                current.activation_type is ActivationType.TRIGGER
+                and activation != current.activation_triggers
+            ):
+                updated = updated.updated(
+                    status=_trigger_waiting_status(
+                        now, current.available_from, current.expires_at
+                    ),
+                    current_occurrence_id=None,
+                    due=None,
+                    scheduled_due=None,
+                    last_triggered_at=None,
+                    snoozed_until=None,
+                )
+            # Removing the last listener must not leave the occurrence waiting
+            # forever. Re-evaluate the remaining rules after the durable edit.
+            release_wait = (
+                current.status is ReminderStatus.WAITING_FOR_CONTEXT
+                and bool(current.delivery_triggers)
+                and not delivery
+            )
+            if release_wait:
+                active = _find_occurrence(current, current.current_occurrence_id)
+                if active is None:
+                    raise ReminderValidationError(
+                        "Active occurrence history is missing"
+                    )
+                if active.expires_at is None or active.expires_at > now:
+                    scheduled = active.updated(
+                        status=OccurrenceStatus.SCHEDULED,
+                        context_eligible_at=None,
+                        expires_at=None,
+                    )
+                    updated = updated.updated(
+                        status=ReminderStatus.PENDING,
+                        occurrence_history=tuple(
+                            _replace_occurrence(
+                                list(current.occurrence_history), scheduled
+                            )
+                        ),
+                    )
             await self._async_validate_security(updated)
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
-            if any(getattr(current, key) != value for key, value in values.items()):
-                self._native_runtime.invalidate_callbacks(reminder_id)
             self._reschedule(force=True)
         await self._native_runtime.async_sync(self._reminders.values())
+        if release_wait:
+            await self._async_process_due(dt_util.utcnow())
+            updated = await self.async_get(reminder_id)
         self._notify_changed({current.user_id})
         return updated
 
     async def _async_process_due(
         self, effective_now: datetime, *, recover_missed: bool = False
     ) -> None:
-        """Apply native delivery gates before the established due processor."""
-        effective_now = effective_now.astimezone(UTC)
-        candidates = [
-            reminder
-            for reminder in tuple(self._reminders.values())
-            if reminder.activation_type is ActivationType.TIME
-            and not reminder.paused
-            and reminder.status is ReminderStatus.PENDING
-            and reminder.due is not None
-            and reminder.due <= effective_now
-            and (reminder.delivery_triggers or reminder.delivery_conditions)
-        ]
-        for reminder in candidates:
-            # Let the shared recovery processor apply the series skip policy
-            # before native gates can change PENDING into WAITING_FOR_CONTEXT.
-            if (
-                recover_missed
-                and reminder.recurrence is not None
-                and reminder.missed_occurrence_policy is MissedOccurrencePolicy.SKIP
-                and reminder.due is not None
-                and reminder.due < effective_now
-            ):
-                continue
-            try:
-                await self._async_validate_security(reminder)
-            except ReminderValidationError:
-                await self._async_skip_native_condition_failure(
-                    reminder.id,
-                    effective_now,
-                    reason="permission_denied",
-                    expected=reminder,
-                )
-                continue
-            conditions_match = await self._native_runtime.async_conditions_match(
-                reminder
-            )
-            if reminder.delivery_triggers:
-                await self._async_begin_native_delivery_wait(
-                    reminder.id, effective_now, expected=reminder
-                )
-                continue
-            if conditions_match and reminder.delivery_conditions:
-                continue
-            if reminder.delivery_conditions and not conditions_match:
-                await self._async_skip_native_condition_failure(
-                    reminder.id, effective_now, expected=reminder
-                )
+        """Reconcile native listeners after any due-time transitions."""
         await super()._async_process_due(effective_now, recover_missed=recover_missed)
         await self._native_runtime.async_sync(self._reminders.values())
+
+    async def _async_check_native_delivery(
+        self, reminder: Reminder, now: datetime
+    ) -> bool:
+        """Check a single due snapshot before the manager commits its claim."""
+        try:
+            await self._async_validate_security(reminder)
+        except ReminderValidationError:
+            await self._async_skip_native_condition_failure(
+                reminder.id,
+                now,
+                reason="permission_denied",
+                expected=reminder,
+            )
+            return False
+        if _retrying_delivery(reminder):
+            return True
+        if reminder.delivery_triggers:
+            await self._async_begin_native_delivery_wait(
+                reminder.id, now, expected=reminder
+            )
+            return False
+        if not await self._native_runtime.async_conditions_match(reminder):
+            await self._async_skip_native_condition_failure(
+                reminder.id, now, expected=reminder
+            )
+            return False
+        return True
 
     async def _async_begin_native_delivery_wait(
         self, reminder_id: str, now: datetime, *, expected: Reminder | None = None
@@ -347,17 +376,20 @@ class NativeReminderManager(ReminderManager):
             ):
                 return
             occurrence = _find_occurrence(reminder, reminder.current_occurrence_id)
-            if (
-                occurrence is None
-                or occurrence.status is not OccurrenceStatus.SCHEDULED
-            ):
+            history = list(reminder.occurrence_history)
+            if occurrence is None:
+                occurrence = _new_occurrence(
+                    reminder.due, scheduled_due=reminder.scheduled_due or reminder.due
+                )
+                history.append(occurrence)
+            elif occurrence.status is not OccurrenceStatus.SCHEDULED:
                 return
             skipped = occurrence.updated(
                 status=OccurrenceStatus.SKIPPED,
                 completed_at=now,
                 completion_reason=reason,
             )
-            history = _replace_occurrence(list(reminder.occurrence_history), skipped)
+            history = _replace_occurrence(history, skipped)
             if reminder.recurrence is not None:
                 updated = _advance_recurring_series(
                     reminder,
@@ -401,16 +433,24 @@ class NativeReminderManager(ReminderManager):
                 reminder_id, cause=cause, context=trigger_context, expected=reminder
             )
         elif role == "delivery":
-            reminder = await self.async_get(reminder_id)
-            if await self._native_runtime.async_conditions_match(reminder):
-                await self.async_activate_native_delivery(
-                    reminder_id, cause=cause, context=trigger_context, expected=reminder
-                )
+            await self.async_activate_native_delivery(
+                reminder_id, cause=cause, context=trigger_context, expected=reminder
+            )
         elif role == "completion":
             await self.async_complete_native(
                 reminder_id, cause=cause, context=trigger_context, expected=reminder
             )
         await self._native_runtime.async_sync(self._reminders.values())
+
+    async def _async_activation_conditions_match(self, reminder: Reminder) -> bool:
+        """Apply Only-if conditions to native and classic trigger activations."""
+        if not reminder.delivery_conditions:
+            return True
+        try:
+            await self._async_validate_security(reminder)
+        except ReminderValidationError:
+            return False
+        return await self._native_runtime.async_conditions_match(reminder)
 
     async def async_activate_native_trigger(
         self,
@@ -421,11 +461,16 @@ class NativeReminderManager(ReminderManager):
         expected: Reminder | None = None,
     ) -> str:
         """Claim one HA-native activation trigger hit."""
+        expected = expected or self._reminders.get(reminder_id)
+        if expected is None or not await self._async_activation_conditions_match(
+            expected
+        ):
+            return "inactive"
         now = dt_util.utcnow()
         owner: str | None = None
         async with self._lock:
             current = self._reminders.get(reminder_id)
-            if expected is not None and current != expected:
+            if current is not expected:
                 return "inactive"
             if (
                 self._unloaded
@@ -526,6 +571,11 @@ class NativeReminderManager(ReminderManager):
         expected: Reminder | None = None,
     ) -> str:
         """Claim a native context-waiting occurrence and deliver it once."""
+        expected = expected or self._reminders.get(reminder_id)
+        if expected is None or not await self._async_activation_conditions_match(
+            expected
+        ):
+            return "inactive"
         now = dt_util.utcnow()
         expired = False
         async with self._lock:
@@ -609,39 +659,8 @@ class NativeReminderManager(ReminderManager):
                 next_escalation_at=None,
             )
             history = _replace_occurrence(list(current.occurrence_history), completed)
-            if (
-                current.recurrence is not None
-                and occurrence.id != current.current_occurrence_id
-            ):
-                updated = current.updated(
-                    occurrence_history=tuple(history), updated_at=now
-                )
-            elif current.recurrence is not None:
-                scheduled_due = current.scheduled_due or occurrence.scheduled_due
-                next_due = next_due_after(current.recurrence, max(now, scheduled_due))
-                if next_due is not None:
-                    next_item = _new_occurrence(next_due)
-                    history.append(next_item)
-                    updated = current.updated(
-                        status=ReminderStatus.PENDING,
-                        due=next_due,
-                        scheduled_due=next_due,
-                        current_occurrence_id=next_item.id,
-                        current_occurrence_number=occurrence_number(
-                            current.recurrence, next_due
-                        ),
-                        last_occurrence_due=scheduled_due,
-                        last_occurrence_status=ReminderStatus.COMPLETED,
-                        occurrence_history=tuple(history),
-                        updated_at=now,
-                    )
-                else:
-                    updated = current.updated(
-                        status=ReminderStatus.COMPLETED,
-                        current_occurrence_id=completed.id,
-                        occurrence_history=tuple(history),
-                        updated_at=now,
-                    )
+            if current.recurrence is not None:
+                updated = _resolve_series_occurrence(current, history, completed, now)
             elif (
                 current.activation_type is ActivationType.TRIGGER
                 and current.repeat_policy is not TriggerRepeatPolicy.ONCE
@@ -666,7 +685,7 @@ class NativeReminderManager(ReminderManager):
             self._reschedule(force=True)
         self._notify_changed({current.user_id})
         self._fire_lifecycle_event(
-            current, "automatically_completed", occurrence_id=completed.id
+            updated, "automatically_completed", occurrence_id=completed.id
         )
         return "completed"
 

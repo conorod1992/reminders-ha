@@ -399,3 +399,152 @@ async def test_unchanged_policy_does_not_restart_exhausted_escalation(env, nativ
     occurrence = (await manager.async_get(item.id)).occurrence_history[-1]
     assert occurrence.escalation_attempt_count == 1
     assert [attempt.number for attempt in occurrence.escalation_history] == [1, 2]
+
+
+async def test_completing_final_delivery_resolves_series_and_event(env):
+    manager = env.manager
+    reminder = await manager.async_create_recurring(
+        user_id="u1",
+        title="Task",
+        recurrence=daily(1),
+        acknowledgement_policy=REQUIRED,
+        allow_manual_completion=True,
+    )
+    await env.tick(MIN)
+    await manager.async_complete(reminder.id)
+    current = await manager.async_get(reminder.id)
+    assert current.occurrence_history[0].status is OccurrenceStatus.COMPLETED
+    assert current.status is ReminderStatus.COMPLETED
+    assert current.last_occurrence_status is ReminderStatus.COMPLETED
+    assert (await manager.async_list(statuses={ReminderStatus.COMPLETED})) == [current]
+    assert env.events[-1]["reminder_status"] == "completed"
+    assert env.events[-1]["occurrence_status"] == "completed"
+
+
+async def test_acknowledging_first_delivery_does_not_resolve_final_delivery(env):
+    manager = env.manager
+    reminder = await manager.async_create_recurring(
+        user_id="u1", title="Task", recurrence=daily(2), acknowledgement_policy=REQUIRED
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    await manager.async_acknowledge(
+        reminder.id, occurrence_id=reminder.current_occurrence_id
+    )
+    current = await manager.async_get(reminder.id)
+    assert (
+        current.occurrence_history[-1].status
+        is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+    )
+    assert current.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
+    assert env.events[-1]["reminder_status"] == "awaiting_acknowledgement"
+    assert env.events[-1]["occurrence_status"] == "acknowledged"
+    await manager.async_acknowledge(
+        reminder.id, occurrence_id=current.current_occurrence_id
+    )
+    assert (await manager.async_get(reminder.id)).status is ReminderStatus.ACKNOWLEDGED
+    assert env.events[-1]["reminder_status"] == "acknowledged"
+
+
+@pytest.mark.parametrize("final_action", ["acknowledge", "complete"])
+async def test_resolving_final_then_older_keeps_final_status_and_events(
+    env, final_action
+):
+    manager = env.manager
+    reminder = await manager.async_create_recurring(
+        user_id="u1",
+        title="Task",
+        recurrence=daily(2),
+        acknowledgement_policy=REQUIRED,
+        allow_manual_completion=True,
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    final = await manager.async_get(reminder.id)
+    action = (
+        manager.async_acknowledge
+        if final_action == "acknowledge"
+        else manager.async_complete
+    )
+    status = (
+        ReminderStatus.ACKNOWLEDGED
+        if final_action == "acknowledge"
+        else ReminderStatus.COMPLETED
+    )
+    await action(reminder.id, occurrence_id=final.current_occurrence_id)
+    assert (
+        env.events[-1]["occurrence_status"]
+        == env.events[-1]["reminder_status"]
+        == status.value
+    )
+    earlier_action = (
+        manager.async_complete
+        if final_action == "acknowledge"
+        else manager.async_acknowledge
+    )
+    await earlier_action(reminder.id, occurrence_id=reminder.current_occurrence_id)
+    resolved = await manager.async_get(reminder.id)
+    assert resolved.status is resolved.last_occurrence_status is status
+    assert resolved.due is None and manager.scheduled_for is None
+    assert env.events[-1]["occurrence_id"] == reminder.current_occurrence_id
+    assert env.events[-1]["reminder_status"] == status.value
+    assert (await manager.async_list(statuses={status})) == [resolved]
+
+
+@pytest.mark.parametrize("native", [False, True])
+async def test_automatic_completion_of_final_delivery_reports_consistent_state(
+    env, native, monkeypatch
+):
+    manager = env.manager
+    reminder = await manager.async_create_recurring(
+        user_id="u1",
+        title="Auto",
+        recurrence=daily(1),
+        acknowledgement_policy=REQUIRED,
+        complete_when=None if native else {"type": "named", "trigger_id": "done"},
+    )
+    if native:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(manager._native_runtime, "async_sync", AsyncMock())
+        monkeypatch.setattr(
+            "custom_components.reminders.native_automation.async_validate_native_triggers",
+            AsyncMock(),
+        )
+        await manager.async_set_native_rules(
+            reminder.id,
+            completion_triggers=[{"trigger": "event", "event_type": "done"}],
+        )
+    await env.tick(MIN)
+    action = (
+        manager.async_complete_native
+        if native
+        else manager.async_complete_automatically
+    )
+    assert await action(reminder.id, cause="done", context={}) == "completed"
+    resolved = await manager.async_get(reminder.id)
+    assert (
+        resolved.status is resolved.last_occurrence_status is ReminderStatus.COMPLETED
+    )
+    assert resolved.due is None and manager.scheduled_for is None
+    assert (
+        env.events[-1]["reminder_status"]
+        == env.events[-1]["occurrence_status"]
+        == "completed"
+    )
+
+
+async def test_restart_reconciles_old_final_acknowledgement_against_actual_row(env):
+    item = await env.manager.async_create_recurring(
+        user_id="u1",
+        title="Task",
+        recurrence=daily(2),
+        acknowledgement_policy=REQUIRED,
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    latest = await env.manager.async_get(item.id)
+    stale = latest.updated(status=ReminderStatus.ACKNOWLEDGED)
+    records, _ = deserialize_storage(serialize_storage({item.id: stale}, {}))
+    assert records[item.id].status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
+    assert records[item.id].occurrence_history == latest.occurrence_history

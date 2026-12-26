@@ -897,7 +897,9 @@ Reminders atomically removes stale **externally managed** reminders for that sco
 
 `reminders.set_native_rules` exposes the same validated Home Assistant-native activation, delivery, delivery-condition, and completion rule lists used by the advanced panel editor.
 
-The replacement is atomic: rule configuration is validated before the durable reminder state is changed.
+Rule configuration is validated before an atomic save. Delivery triggers apply to scheduled reminders. Removing the last delivery trigger releases an existing wait and checks any remaining conditions immediately. On triggered reminders, delivery conditions are checked on each activation. A false result leaves the reminder armed for another hit.
+
+After a restart, a delivery that already passed its gates is retried using the same occurrence and fresh permission checks. A missed-occurrence skip policy only applies to work that had not been claimed. If a provider accepted the original send before Home Assistant could record its result, the retry can produce a duplicate.
 
 ### External actions
 

@@ -280,6 +280,8 @@ async def async_update_native_triggered(
         if rearm:
             updates.update(
                 status=_trigger_waiting_status(now, available, expiry),
+                last_triggered_at=None,
+                snoozed_until=None,
                 current_occurrence_id=None,
                 trigger_duration_waits=tuple(
                     wait
