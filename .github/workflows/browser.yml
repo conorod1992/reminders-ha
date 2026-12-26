@@ -51,6 +51,7 @@ jobs:
           HA_STORAGE_STATE: ${{ runner.temp }}/reminders-auth.json
           HA_NONADMIN_STORAGE_STATE: ${{ runner.temp }}/reminders-ordinary-auth.json
           HA_E2E_MUTATE: "1"
+          HA_E2E_DISPOSABLE: "1"
         run: npm run test:e2e
       - name: Home Assistant logs on failure
         if: failure()

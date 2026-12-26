@@ -9,7 +9,6 @@ if (proto && !proto.__robustStartupInstalled) {
 
   const originalShowError = proto._showError;
   const originalClearError = proto._clearError;
-  const originalDisconnected = proto.disconnectedCallback;
 
   proto._showError = function (error) {
     if (this._startupPhase) this._startupLoadError = error;
@@ -77,7 +76,7 @@ if (proto && !proto.__robustStartupInstalled) {
     }
   };
 
-  proto.disconnectedCallback = function () {
+  proto._disconnectStartup = function () {
     this._startupGeneration = (this._startupGeneration || 0) + 1;
     // Retire any page request which started before the disconnect.
     // Otherwise a late response could redraw an obsolete panel after teardown.
@@ -86,7 +85,6 @@ if (proto && !proto.__robustStartupInstalled) {
     _removeRetryUi(this);
     this._startupInFlight = false;
     this._startupPhase = false;
-    originalDisconnected.call(this);
   };
 }
 

@@ -59,9 +59,18 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    // The browser captures lifecycle callbacks when the element is defined.
+    // Delegate so the startup module can retire its in-flight work as well.
+    this._disconnectStartup?.();
+    clearTimeout(this._searchTimer);
+    this._searchTimer = undefined;
+    this._openMenuIds = undefined;
+    const dialog = this.shadowRoot?.querySelector?.("#dialog");
+    if (dialog) dialog._preferencesSession = undefined;
     if (this._unsubscribe) this._unsubscribe();
     this._unsubscribe = undefined;
     this._started = false;
+    this._loading = true;
   }
 
   async _start() {
@@ -151,7 +160,7 @@ class RemindersManagementPanel extends HTMLElement {
     ].join("|");
     if (host.childElementCount && this._filtersKey === filterKey) {
       const existingSearch = host.querySelector('input[type="search"]');
-      if (existingSearch && this.shadowRoot.activeElement !== existingSearch) {
+      if (existingSearch && !this._searchTimer && this.shadowRoot.activeElement !== existingSearch) {
         existingSearch.value = this._query;
       }
       return;
@@ -173,10 +182,14 @@ class RemindersManagementPanel extends HTMLElement {
     search.type = "search";
     search.placeholder = this._view === "history" ? "Search history" : "Search title or message";
     search.value = this._query;
-    let timer;
     search.oninput = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { this._query = search.value.trim(); this._load(); }, 250);
+      clearTimeout(this._searchTimer);
+      const query = search.value.trim();
+      this._searchTimer = setTimeout(() => {
+        this._searchTimer = undefined;
+        this._query = query;
+        this._load();
+      }, 250);
     };
     toolbar.append(search);
     if (this._hass?.user?.is_admin) toolbar.append(this._scopeControls());
@@ -207,6 +220,10 @@ class RemindersManagementPanel extends HTMLElement {
   _renderList() {
     const host = this.shadowRoot?.querySelector("#list");
     if (!host) return;
+    const menus = host.querySelectorAll?.("details.overflow");
+    if (menus?.length) {
+      this._openMenuIds = new Set([...menus].filter((menu) => menu.open).map((menu) => menu._reminderId));
+    }
     host.replaceChildren();
     if (this._loading) { host.innerHTML = '<div class="loading">Loading...</div>'; return; }
     const values = this._view === "history" ? this._history : this._items;
@@ -332,6 +349,8 @@ class RemindersManagementPanel extends HTMLElement {
       actions.append(this._action("Dismiss", () => this._acknowledge(reminder, single.id)));
     }
     const overflow = document.createElement("details"); overflow.className = "overflow"; overflow.innerHTML = '<summary aria-label="More actions">⋮</summary><div class="overflow-menu"></div>';
+    overflow._reminderId = reminder.id;
+    overflow.open = Boolean(this._openMenuIds?.has(reminder.id));
     const menu = overflow.querySelector(".overflow-menu");
     if (!reminder.managed_externally) menu.append(this._action("Edit", () => this._openReminderForm(reminder)));
     menu.append(this._action("Duplicate", () => this._openReminderForm(null, reminder)));
@@ -1198,7 +1217,7 @@ class RemindersManagementPanel extends HTMLElement {
   async _openPreferences(firstRun) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     let target = this._hass.user.id;
-    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours for voice</span></label><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
+    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
     if (this._hass.user.is_admin && !firstRun) {
       const label = document.createElement("label"); label.textContent = "Preferences for";
       const select = this._userSelect(target); label.append(select); dialog.querySelector("#preference-user").append(label);
@@ -1206,26 +1225,32 @@ class RemindersManagementPanel extends HTMLElement {
     }
     const preferenceSession = Symbol();
     dialog._preferencesSession = preferenceSession;
+    dialog.addEventListener?.("close", () => {
+      if (dialog._preferencesSession === preferenceSession) dialog._preferencesSession = undefined;
+    }, { once: true });
     let preferenceRequest = 0;
     const load = async (userId) => {
       target = userId;
       const request = ++preferenceRequest;
       dialog._preferencesOwner = null;
+      dialog._originalPreferences = null;
+      if (firstRun) dialog.querySelector(".cancel").disabled = true;
       for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = true;
       try {
         const prefs = (await this._call("get_preferences", { user_id: userId })).preferences;
         if (request !== preferenceRequest || dialog._preferencesSession !== preferenceSession || !dialog.open) return;
         this._populatePreferences(dialog, prefs);
+        dialog._originalPreferences = prefs;
         dialog._preferencesOwner = userId;
+        if (firstRun) dialog.querySelector(".cancel").disabled = false;
         for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = false;
       } catch (error) { if (request === preferenceRequest && dialog._preferencesSession === preferenceSession && dialog.open) this._dialogError(dialog, error); }
     };
     dialog.querySelector(".cancel").onclick = async () => {
-      if (firstRun && dialog._preferencesOwner === target) await this._savePreferences(dialog, target, true);
-      dialog.close();
+      if (!firstRun || await this._savePreferences(dialog, target, true)) dialog.close();
     };
     dialog.querySelector(".save").onclick = async () => {
-      if (await this._savePreferences(dialog, target, true)) dialog.close();
+      if (await this._savePreferences(dialog, target)) dialog.close();
     };
     for (const button of dialog.querySelectorAll("[data-test]")) button.onclick = () => this._testDelivery(dialog, target, button.dataset.test);
     if (!this._hass.user?.is_admin) dialog.querySelector(".mobile-app-label")?.classList.add("hidden");
@@ -1250,6 +1275,13 @@ class RemindersManagementPanel extends HTMLElement {
     }
     dialog.querySelector("[name=require_acknowledgement]").checked = prefs.require_acknowledgement;
     dialog.querySelector("[name=quiet_enabled]").checked = prefs.quiet_hours_enabled;
+    const describe = (keys) => keys.map((key) => ({
+      phone: "phone", voice: "voice", persistent_notification: "Home Assistant alerts",
+    })[key] || key).join(", ") || "none";
+    dialog.querySelector(".quiet-summary").textContent =
+      `Quiet channels: ${describe(prefs.quiet_hours_channels || ["voice"])}. `
+      + `Fallback: ${describe(prefs.quiet_hours_fallback_channels || ["persistent_notification"])}. `
+      + "Change these channels with the set_user_preferences action.";
     dialog.querySelector("[name=quiet_start]").value = prefs.quiet_hours_start;
     dialog.querySelector("[name=quiet_end]").value = prefs.quiet_hours_end;
     dialog.querySelector("[name=retention_days]").value = prefs.history_retention_days;
@@ -1273,14 +1305,26 @@ class RemindersManagementPanel extends HTMLElement {
     };
   }
 
-  async _savePreferences(dialog, target) {
+  async _savePreferences(dialog, target, useDefaults = false) {
     if (dialog._preferencesOwner !== target || dialog._preferencesSaving) return false;
+    const session = dialog._preferencesSession;
+    const original = dialog._originalPreferences;
+    const current = () => dialog._preferencesSession === session && dialog._preferencesOwner === target;
     dialog._preferencesSaving = true;
     try {
-      const result = await this._call("set_preferences", this._preferencesPayload(dialog, target));
+      const payload = useDefaults
+        ? { user_id: target, ...original.default_delivery_policy, configured: true }
+        : this._preferencesPayload(dialog, target);
+      if (!useDefaults && original && (
+        payload.history_retention_days < original.history_retention_days
+        || payload.history_max_occurrences < original.history_max_occurrences
+      ) && !globalThis.confirm("Reducing history limits can permanently remove older occurrences when you save. Continue?")) return false;
+      const result = await this._call("set_preferences", payload);
+      if (!current()) return false;
       if (target === this._hass.user.id) this._preferences = result.preferences;
       return true;
     } catch (error) {
+      if (!current()) return false;
       const host = dialog.querySelector(".test-result");
       if (host) { host.className = "test-result hint"; host.textContent = error.message || String(error); }
       else this._showError(error);

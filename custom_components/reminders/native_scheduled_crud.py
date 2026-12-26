@@ -13,6 +13,8 @@ from .manager import (
     _find_occurrence,
     _new_occurrence,
     _normalize_due,
+    _normalize_edit_policies,
+    _normalize_schedule_edit,
     _rebase_escalations,
     _replace_occurrence,
     _rotate_notification_action_tokens,
@@ -117,6 +119,7 @@ async def async_update_native_scheduled(
                 bool(changes.get("managed_externally", current.managed_externally)),
             )
         _validate_policy(changes.get("delivery_policy"))
+        _normalize_edit_policies(changes)
         if "escalation" in changes:
             changes["escalation"] = _coerce_escalation(changes["escalation"])
         for field in ("escalation", "recurrence"):
@@ -135,15 +138,7 @@ async def async_update_native_scheduled(
         history = list(current.occurrence_history)
         active = _find_occurrence(current, current.current_occurrence_id)
         time_rearmed = False
-        if "due" in changes and current.recurrence is None:
-            normalized_due = _normalize_due(changes["due"])
-            if normalized_due == (
-                current.scheduled_due
-                or (active.scheduled_due if active is not None else None)
-            ):
-                changes.pop("due")
-            else:
-                changes["due"] = normalized_due
+        _normalize_schedule_edit(current, changes)
 
         # An edit to the complete delivery-rule snapshot rearms a context wait.
         # Normalizing the active occurrence to scheduled lets the new rule set be
@@ -210,6 +205,7 @@ async def async_update_native_scheduled(
             time_rearmed = True
             new_due = _normalize_due(changes["due"])
             changes["due"] = new_due
+            changes["scheduled_due"] = new_due
             if active and active.status is OccurrenceStatus.SCHEDULED:
                 history = _replace_occurrence(
                     history,

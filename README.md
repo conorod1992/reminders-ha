@@ -118,7 +118,7 @@ Use phone or voice delivery when you want the delivered notification itself to c
 
 Entity choices use friendly Home Assistant names, so you do not need to type entity IDs into the panel.
 
-You can dismiss the setup dialog and continue using Reminders normally.
+Choose **Use defaults** to keep the original settings and discard unsaved setup changes. **Save preferences** applies the form. A failed save keeps the dialog open for retry.
 
 Administrators always see the first-run setup for their own account. Managing another user's preferences is done separately from **Preferences**.
 
@@ -281,7 +281,9 @@ Default retention is:
 
 Both can be changed in Preferences.
 
-Currently active occurrences and occurrences still waiting for dismissal are protected from pruning.
+Pending deliveries, context waits, snoozes, in-flight attempts and occurrences still awaiting dismissal, manual completion or an external action are protected. They can exceed the count limit until resolved. A late completion or dismissal ages from the time of that action.
+
+History hides expired entries on read. Reminders prunes saved history at startup, on affected writes and on the first write after a day has passed since the last full check. Reducing either limit can immediately remove older entries. A reminder keeps its identity and original schedule when its last resolved row expires.
 
 Deleting a reminder also deletes its stored history.
 
@@ -343,6 +345,8 @@ Quiet hours do **not** move the reminder to a later time.
 The reminder is still considered due at its scheduled time. Its history records which delivery methods were suppressed.
 
 Urgent reminders can optionally bypass quiet hours.
+
+Preferences shows the quiet and fallback channels. Use `reminders.set_user_preferences` to change `quiet_hours_channels` or `quiet_hours_fallback_channels`. Omitting either list keeps the user's existing setting. An explicit empty fallback list disables fallback delivery.
 
 ## Repeating reminders
 
@@ -871,6 +875,8 @@ For stable synchronization, prefer the dedicated integration-facing actions belo
 This allows the same source object to have separate reminders for different Home Assistant users without cross-user collisions.
 
 The action accepts a reminder `kind` (`one_time`, `recurring`, or `triggered`) plus the complete desired create payload in `data`. It creates the reminder if the key does not exist or updates the existing externally managed reminder if it does.
+
+Repeating a one-time schedule preserves a temporary snooze or a completed result. Changing the requested date reschedules the reminder, even if the new date appeared in an earlier occurrence. Omitted acknowledgement and quiet-hours policies revert to their creation defaults.
 
 An existing reminder under the key is never silently taken over if it is not marked `managed_externally`. Changing an existing external reminder to a different semantic kind also requires deleting/reconciling it first rather than silently converting it.
 

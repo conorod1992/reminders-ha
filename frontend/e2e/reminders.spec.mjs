@@ -77,6 +77,8 @@ test("create, find and delete a disposable reminder through the real UI", async 
   const card = panel.locator(".card", { hasText: title });
   await expect(card).toBeVisible();
   await card.locator("summary[aria-label='More actions']").click();
+  await expect(card.getByRole("button", { name: "Delete" })).toBeVisible();
+  await panel.evaluate((element) => element._load());
   await card.getByRole("button", { name: "Delete" }).click();
   const confirm = panel.locator("dialog");
   await confirm.getByRole("button", { name: "Delete" }).click();
@@ -253,4 +255,122 @@ test("relative shortcut refreshes the summary and sends the later instance of a 
   expect(result[1]).toBe("2026-10-25T01:05:00.000Z");
   expect(result[2]).toContain("02:15");
   expect(result[3]).toBe("2026-10-25T02:15:00");
+});
+
+test.describe("disposable preferences", () => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1"
+    || process.env.HA_URL !== "http://localhost:8123", "Requires a disposable HA profile");
+
+  const restore = async (panel, { default_delivery_policy, ...settings }) =>
+    callReminder(panel, "set_preferences", { ...default_delivery_policy, ...settings });
+
+  test("saving preferences preserves quiet channels and warns before pruning", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      const { preferences } = await callReminder(panel, "set_preferences", {
+        channels: ["persistent_notification"], quiet_hours_enabled: true,
+        quiet_hours_channels: ["phone", "voice"], quiet_hours_fallback_channels: [],
+      });
+      await panel.evaluate((element) => element._openPreferences(false));
+      const dialog = panel.locator("dialog");
+      await expect(dialog.locator(".quiet-summary")).toContainText("phone, voice");
+      await expect(dialog.locator(".quiet-summary")).toContainText("Fallback: none");
+      await dialog.locator(".save").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual(preferences);
+
+      await panel.evaluate((element) => element._openPreferences(false));
+      await dialog.locator("details summary").click();
+      await dialog.locator('[name="retention_days"]').fill("1");
+      page.once("dialog", async (confirm) => {
+        expect(confirm.message()).toMatch(/permanently remove/);
+        await confirm.dismiss();
+      });
+      await dialog.locator(".save").click();
+      await expect(dialog).toBeVisible();
+      await dialog.locator(".cancel").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual(preferences);
+    } finally { await restore(panel, original); }
+  });
+
+  test("Use defaults ignores draft edits and keeps a failed save open for retry", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      const { preferences } = await callReminder(panel, "set_preferences", {
+        channels: ["persistent_notification"], configured: false,
+      });
+      await panel.evaluate(async (element) => {
+        await element._openPreferences(true);
+        const call = element._call.bind(element);
+        element._call = async (op, payload) => {
+          if (op === "set_preferences") {
+            element._call = call;
+            throw new Error("Test save failed");
+          }
+          return call(op, payload);
+        };
+      });
+      const dialog = panel.locator("dialog");
+      await dialog.locator("details summary").click();
+      await dialog.locator('[name="retention_days"]').fill("1");
+      await dialog.locator('.channels input[value="phone"]').check();
+      const defaults = dialog.getByRole("button", { name: "Use defaults" });
+      await defaults.click();
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator(".test-result")).toContainText("Test save failed");
+      await defaults.click();
+      await expect(dialog).not.toBeVisible();
+      const saved = (await callReminder(panel, "get_preferences")).preferences;
+      expect(saved).toEqual({ ...preferences, configured: true });
+    } finally { await restore(panel, original); }
+  });
+});
+
+test("real element disconnect invalidates a late response and cleans up subscriptions", async ({ page }) => {
+  const panel = await openReminders(page);
+  const observed = await panel.evaluate(async (live) => {
+    const child = document.createElement(live.localName);
+    const preferences = (await live._hass.callWS({ type: "reminders/get_preferences" })).preferences;
+    let requests = 0, subscriptions = 0, released = 0;
+    const delayed = Promise.withResolvers();
+    const subscribed = Promise.withResolvers();
+    const firstStarted = Promise.withResolvers();
+    const hass = {
+      ...live._hass, user: { ...live._hass.user, is_admin: false },
+      callWS: async (msg) => {
+        if (msg.type === "reminders/get_preferences") {
+          if (++requests === 1) {
+            firstStarted.resolve();
+            return delayed.promise;
+          }
+          return { preferences: { ...preferences, history_retention_days: 90, configured: true } };
+        }
+        return { reminders: [], total: 0 };
+      },
+      connection: {
+        subscribeMessage: async () => {
+          subscriptions++;
+          subscribed.resolve();
+          return () => { released++; };
+        },
+      },
+    };
+    child.hass = hass;
+    document.body.append(child);
+    await firstStarted.promise;
+    child.remove();
+    document.body.append(child);
+    delayed.resolve({ preferences: { ...preferences, history_retention_days: 77, configured: true } });
+    await subscribed.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const days = child._preferences?.history_retention_days;
+    child.hass = hass;
+    child.remove();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { requests, subscriptions, released, days };
+  });
+  expect(observed).toEqual({ requests: 2, subscriptions: 1, released: 1, days: 90 });
 });

@@ -28,7 +28,12 @@ from .const import (
     SERVICE_UPSERT,
 )
 from .interop_manager import InteropReminderManager
-from .manager import ReminderNotFoundError, ReminderValidationError
+from .manager import (
+    ReminderNotFoundError,
+    ReminderValidationError,
+    _normalize_edit_policies,
+    _normalize_schedule_edit,
+)
 from .models import ActivationType, Reminder
 from .recurrence import RecurrenceError
 from .services import (
@@ -180,18 +185,12 @@ def async_register_interop_services(hass: HomeAssistant) -> None:
             _validate_existing_kind(existing, kind)
             changes = _desired_update(hass, desired, kind)
             # Diff normalized configuration, never the occurrence's mutable due time.
+            _normalize_schedule_edit(existing, changes)
             changes = {
                 key: value
                 for key, value in changes.items()
-                if value != getattr(existing, key)
+                if key == "due" or value != getattr(existing, key)
             }
-            if "due" in changes:
-                original_due = existing.scheduled_due or next(
-                    (item.scheduled_due for item in existing.occurrence_history),
-                    existing.due,
-                )
-                if changes["due"] == original_due:
-                    changes.pop("due")
             if not changes:
                 return {"reminder": existing.to_dict()}
             updated = await manager.async_update(
@@ -351,6 +350,7 @@ def _desired_update(
             )
         }
     )
+    _normalize_edit_policies(changes)
     changes["external_actions"] = tuple(desired.get("external_actions", ()))
     changes["delivery_policy"] = _policy_from_data(desired)
     if kind == "triggered":

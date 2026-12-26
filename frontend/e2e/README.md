@@ -6,7 +6,7 @@ These Playwright checks operate against a **running, authenticated Home Assistan
 2. From `frontend/`, install the optional test tooling: `npm install --no-save @playwright/test`, then `npx playwright install chromium`.
 3. Create a Playwright auth-state file for an authorized test account. Store it outside the repository and **never commit it**. For example, use `npx playwright codegen --save-storage=/private/path/ha-auth.json https://YOUR-HA-HOST/`, log in through the opened browser, then close it.
 4. Set `HA_URL` to your HA origin (such as `https://ha.example.test`) and `HA_STORAGE_STATE` to the auth-state file path. Run `npx playwright test -c e2e/playwright.config.mjs` from `frontend/`.
-5. Optionally set `HA_E2E_MUTATE=1` to enable the disposable create/delete journey, **only** against an HA installation where test mutations are acceptable.
+5. Set `HA_E2E_MUTATE=1` only on a test server where creating, delivering, editing and deleting synthetic reminders is acceptable. On a freshly provisioned `http://localhost:8123` instance, also set `HA_E2E_DISPOSABLE=1` to exercise first-run defaults and preference changes. Keep both switches off on household installations.
 
 The suite tests live panel loading, view navigation, search, unsaved form cancellation, keyboard focus, authorized deep-link fallback, and optional create/delete. Failure traces/screenshots are saved in `frontend/e2e/artifacts/`; they may contain private HA state, so treat them as sensitive and do not upload them to public PRs.
 

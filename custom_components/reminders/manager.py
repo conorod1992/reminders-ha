@@ -94,6 +94,7 @@ class ReminderManager:
         self._scheduled_for: datetime | None = None
         self._scheduler_retry_at: datetime | None = None
         self._scheduler_failures = 0
+        self._next_history_cleanup: datetime | None = None
         self._loaded = False
         self._unloaded = False
         self._listeners: set[Callable[[frozenset[str]], None]] = set()
@@ -120,6 +121,18 @@ class ReminderManager:
             self._reminders, self._users = deserialize_storage(
                 await self._store.async_load()
             )
+            now = dt_util.utcnow()
+            self._next_history_cleanup = now + timedelta(days=1)
+            retained = {
+                key: _prune_history(
+                    value, self._users.get(value.user_id, UserPreferences()), now
+                )
+                for key, value in self._reminders.items()
+            }
+            if any(
+                value is not self._reminders[key] for key, value in retained.items()
+            ):
+                await self._async_persist_state(retained, self._users)
             self._loaded = True
             bus = getattr(self._hass, "bus", None)
             listen = getattr(bus, "async_listen", None)
@@ -205,6 +218,7 @@ class ReminderManager:
             title=title.strip(),
             message=message,
             due=due,
+            scheduled_due=due,
             created_at=now,
             updated_at=now,
             delivery_policy=delivery_policy,
@@ -576,6 +590,7 @@ class ReminderManager:
         needle = query.casefold().strip() if query else None
         rows: list[dict[str, Any]] = []
         async with self._lock:
+            now = dt_util.utcnow()
             for reminder in self._reminders.values():
                 if user_id is not None and reminder.user_id != user_id:
                     continue
@@ -585,7 +600,10 @@ class ReminderManager:
                     and needle not in (reminder.message or "").casefold()
                 ):
                     continue
-                for occurrence in reminder.occurrence_history:
+                visible = _prune_history(
+                    reminder, self._users.get(reminder.user_id, UserPreferences()), now
+                )
+                for occurrence in visible.occurrence_history:
                     if occurrence.status in {
                         OccurrenceStatus.SCHEDULED,
                         OccurrenceStatus.DELIVERING,
@@ -679,6 +697,7 @@ class ReminderManager:
                     bool(changes.get("managed_externally", current.managed_externally)),
                 )
             _validate_policy(changes.get("delivery_policy"))
+            _normalize_edit_policies(changes)
             now = dt_util.utcnow()
             history = list(current.occurrence_history)
             active = _find_occurrence(current, current.current_occurrence_id)
@@ -686,17 +705,7 @@ class ReminderManager:
                 changes.pop("activation_type", current.activation_type)
             )
             time_rearmed = False
-            # Including the unchanged due value (as the panel does) must not
-            # resurrect an already resolved occurrence.
-            if "due" in changes and current.recurrence is None:
-                normalized_due = _normalize_due(changes["due"])
-                if normalized_due == (
-                    current.scheduled_due
-                    or (active.scheduled_due if active is not None else None)
-                ):
-                    changes.pop("due")
-                else:
-                    changes["due"] = normalized_due
+            _normalize_schedule_edit(current, changes)
             if "available_from" in changes:
                 changes["available_from"] = _normalize_optional_time(
                     changes["available_from"]
@@ -864,6 +873,7 @@ class ReminderManager:
                 time_rearmed = True
                 new_due = _normalize_due(changes["due"])
                 changes["due"] = new_due
+                changes["scheduled_due"] = new_due
                 if active and active.status in {
                     OccurrenceStatus.SCHEDULED,
                     OccurrenceStatus.WAITING_FOR_CONTEXT,
@@ -2476,7 +2486,6 @@ class ReminderManager:
             await async_validate_delivery_policy_permission(self._hass, user_id, policy)
         except ReminderPermissionError as err:
             raise ReminderValidationError(str(err)) from err
-        current = self._users.get(user_id, UserPreferences())
         allowed = {
             "require_acknowledgement",
             "configured",
@@ -2491,48 +2500,49 @@ class ReminderManager:
         unknown = set(changes) - allowed
         if unknown:
             raise ReminderValidationError(f"Unsupported preferences: {sorted(unknown)}")
-        preferences = current.__class__(
-            default_delivery_policy=policy,
-            require_acknowledgement=bool(
-                changes.get("require_acknowledgement", current.require_acknowledgement)
-            ),
-            configured=bool(changes.get("configured", True)),
-            history_retention_days=int(
-                changes.get("history_retention_days", current.history_retention_days)
-            ),
-            history_max_occurrences=int(
-                changes.get("history_max_occurrences", current.history_max_occurrences)
-            ),
-            quiet_hours_enabled=bool(
-                changes.get("quiet_hours_enabled", current.quiet_hours_enabled)
-            ),
-            quiet_hours_start=_coerce_time(
-                changes.get("quiet_hours_start", current.quiet_hours_start)
-            ),
-            quiet_hours_end=_coerce_time(
-                changes.get("quiet_hours_end", current.quiet_hours_end)
-            ),
-            quiet_hours_channels=tuple(
-                changes.get("quiet_hours_channels", current.quiet_hours_channels)
-            ),
-            quiet_hours_fallback_channels=tuple(
-                changes.get(
-                    "quiet_hours_fallback_channels",
-                    current.quiet_hours_fallback_channels,
-                )
-            ),
-        )
-        _validate_preferences(preferences)
         async with self._lock:
+            current = self._users.get(user_id, UserPreferences())
+            preferences = UserPreferences(
+                default_delivery_policy=policy,
+                require_acknowledgement=bool(
+                    changes.get(
+                        "require_acknowledgement", current.require_acknowledgement
+                    )
+                ),
+                configured=bool(changes.get("configured", True)),
+                history_retention_days=int(
+                    changes.get(
+                        "history_retention_days", current.history_retention_days
+                    )
+                ),
+                history_max_occurrences=int(
+                    changes.get(
+                        "history_max_occurrences", current.history_max_occurrences
+                    )
+                ),
+                quiet_hours_enabled=bool(
+                    changes.get("quiet_hours_enabled", current.quiet_hours_enabled)
+                ),
+                quiet_hours_start=_coerce_time(
+                    changes.get("quiet_hours_start", current.quiet_hours_start)
+                ),
+                quiet_hours_end=_coerce_time(
+                    changes.get("quiet_hours_end", current.quiet_hours_end)
+                ),
+                quiet_hours_channels=tuple(
+                    changes.get("quiet_hours_channels", current.quiet_hours_channels)
+                ),
+                quiet_hours_fallback_channels=tuple(
+                    changes.get(
+                        "quiet_hours_fallback_channels",
+                        current.quiet_hours_fallback_channels,
+                    )
+                ),
+            )
+            _validate_preferences(preferences)
             users = dict(self._users)
             users[user_id] = preferences
-            reminders = {
-                key: _prune_history(value, preferences, dt_util.utcnow())
-                if value.user_id == user_id
-                else value
-                for key, value in self._reminders.items()
-            }
-            await self._async_persist_state(reminders, users)
+            await self._async_persist_state(self._reminders, users)
         self._notify_changed({user_id})
         return preferences
 
@@ -3652,9 +3662,14 @@ class ReminderManager:
     ) -> None:
         """Persist proposed state, then commit it to runtime memory."""
         now = dt_util.utcnow()
+        maintenance_due = (
+            self._next_history_cleanup is None or now >= self._next_history_cleanup
+        )
         reminder_copy = {
             key: _prune_history(value, users.get(value.user_id, UserPreferences()), now)
-            if value != self._reminders.get(key)
+            if maintenance_due
+            or value is not self._reminders.get(key)
+            or users.get(value.user_id) != self._users.get(value.user_id)
             else value
             for key, value in reminders.items()
         }
@@ -3665,6 +3680,8 @@ class ReminderManager:
         await self._store.async_save(serialize_storage(reminder_copy, user_copy))
         self._reminders = reminder_copy
         self._users = user_copy
+        if maintenance_due:
+            self._next_history_cleanup = now + timedelta(days=1)
 
     def _snapshot(self) -> StoredData:
         return serialize_storage(dict(self._reminders), dict(self._users))
@@ -3740,6 +3757,49 @@ def _is_quiet_now(
     return quiet_hours_active(
         local_time, preferences.quiet_hours_start, preferences.quiet_hours_end
     )
+
+
+def _one_time_schedule(reminder: Reminder) -> datetime | None:
+    """Return the requested schedule, independent of temporary snoozes."""
+    active = _find_occurrence(reminder, reminder.current_occurrence_id)
+    if active is not None and not active.snoozed:
+        return active.scheduled_due
+    if reminder.scheduled_due is not None:
+        return reminder.scheduled_due
+    if active is not None:
+        # Older post-delivery snoozes created a new row without a parent anchor.
+        for item in reversed(reminder.occurrence_history):
+            if (
+                item.id != active.id
+                and item.completion_source == "snooze"
+                and not item.snoozed
+            ):
+                return item.scheduled_due
+        return active.scheduled_due
+    return reminder.due
+
+
+def _normalize_schedule_edit(current: Reminder, changes: dict[str, Any]) -> None:
+    """Discard a repeated one-off schedule without reviving or moving work."""
+    if "due" not in changes or current.recurrence is not None:
+        return
+    due = _normalize_due(changes["due"])
+    if current.activation_type is ActivationType.TIME and due == _one_time_schedule(
+        current
+    ):
+        changes.pop("due")
+    else:
+        changes["due"] = due
+
+
+def _normalize_edit_policies(changes: dict[str, Any]) -> None:
+    """Normalize external action data and typed editor submissions alike."""
+    if "acknowledgement_policy" in changes:
+        changes["acknowledgement_policy"] = AcknowledgementPolicy(
+            changes["acknowledgement_policy"]
+        )
+    if "quiet_hours_policy" in changes:
+        changes["quiet_hours_policy"] = QuietHoursPolicy(changes["quiet_hours_policy"])
 
 
 def _normalize_due(value: datetime) -> datetime:
@@ -4258,35 +4318,66 @@ def _advance_recurring_series(
 def _prune_history(
     reminder: Reminder, preferences: UserPreferences, now: datetime
 ) -> Reminder:
+    """Keep live work and bounded terminal history independently of the parent."""
+    if not reminder.occurrence_history:
+        return reminder
     cutoff = now - timedelta(days=preferences.history_retention_days)
-    protected = {
-        item.id
-        for item in reminder.occurrence_history
-        if item.id == reminder.current_occurrence_id
-        or item.status
+    protected: set[str] = set()
+    retained: list[Occurrence] = []
+    for item in reminder.occurrence_history:
+        if _is_outstanding(reminder, item):
+            protected.add(item.id)
+        elif _history_timestamp(item) < cutoff:
+            continue
+        retained.append(item)
+    excess = len(retained) - preferences.history_max_occurrences
+    if excess > 0:
+        removable = [item.id for item in retained if item.id not in protected]
+        drop = set(removable[:excess])
+        retained = [item for item in retained if item.id not in drop]
+    if len(retained) == len(reminder.occurrence_history):
+        return reminder
+    active_id = reminder.current_occurrence_id
+    if active_id is not None and not any(item.id == active_id for item in retained):
+        active_id = None
+    return reminder.updated(
+        occurrence_history=tuple(retained),
+        current_occurrence_id=active_id,
+        scheduled_due=(
+            _one_time_schedule(reminder)
+            if reminder.activation_type is ActivationType.TIME
+            and reminder.recurrence is None
+            else reminder.scheduled_due
+        ),
+    )
+
+
+def _is_outstanding(reminder: Reminder, item: Occurrence) -> bool:
+    """Match the panel's actionable deliveries and protect outstanding claims."""
+    return (
+        item.status
         in {
+            OccurrenceStatus.SCHEDULED,
+            OccurrenceStatus.DELIVERING,
             OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
             OccurrenceStatus.WAITING_FOR_CONTEXT,
         }
         or (
-            item.snoozed
-            and item.status in {OccurrenceStatus.SCHEDULED, OccurrenceStatus.DELIVERING}
+            item.status is OccurrenceStatus.DELIVERED
+            and (
+                reminder.allow_manual_completion
+                or bool(reminder.external_actions and not item.external_action_id)
+            )
         )
-    }
-    retained = [
-        item
-        for item in reminder.occurrence_history
-        if item.id in protected or item.scheduled_due >= cutoff
-    ]
-    if len(retained) > preferences.history_max_occurrences:
-        removable = [item for item in retained if item.id not in protected]
-        keep_removable = max(0, preferences.history_max_occurrences - len(protected))
-        keep_ids = (
-            {item.id for item in removable[-keep_removable:]}
-            if keep_removable
-            else set()
-        )
-        retained = [
-            item for item in retained if item.id in protected or item.id in keep_ids
-        ]
-    return reminder.updated(occurrence_history=tuple(retained))
+        or any(attempt.in_flight for attempt in item.escalation_history)
+    )
+
+
+def _history_timestamp(item: Occurrence) -> datetime:
+    """Age a late resolution from when it actually happened."""
+    return (
+        item.completed_at
+        or item.acknowledged_at
+        or item.delivered_at
+        or item.scheduled_due
+    )
