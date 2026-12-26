@@ -977,6 +977,8 @@ Reminder creation, updates, deletion, snoozing, acknowledgement, recurrence adva
 
 Before sending a reminder, due work is persisted as `delivering`.
 
+If the notification provider returns a result and saving it fails, Reminders keeps that result in memory and retries the write. It checks the current occurrence again before saving, so a later dismissal or deletion still takes effect.
+
 If Home Assistant restarts during delivery, that claim is recovered and retried for both timed and triggered reminders.
 
 This intentionally prefers not losing a reminder. In the rare case where an external notification service accepted a message immediately before Home Assistant crashed, a duplicate notification may be possible after restart.

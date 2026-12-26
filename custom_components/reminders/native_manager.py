@@ -16,6 +16,7 @@ from .manager import (
     ReminderValidationError,
     _advance_recurring_series,
     _automatic_completion_occurrence,
+    _claim_occurrence,
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
@@ -544,9 +545,9 @@ class NativeReminderManager(ReminderManager):
                 ):
                     outcome = "inactive"
                 else:
-                    occurrence = _new_occurrence(now).updated(
-                        status=OccurrenceStatus.DELIVERING,
-                        claimed_at=now,
+                    occurrence = _claim_occurrence(
+                        _new_occurrence(now),
+                        now,
                         trigger_type=context.get("trigger_type", "home_assistant"),
                         trigger_summary=context.get("description"),
                         triggered_at=now,
@@ -606,9 +607,9 @@ class NativeReminderManager(ReminderManager):
                 return "inactive"
             expired = occurrence.expires_at is not None and now >= occurrence.expires_at
             if not expired:
-                activated = occurrence.updated(
-                    status=OccurrenceStatus.DELIVERING,
-                    claimed_at=now,
+                activated = _claim_occurrence(
+                    occurrence,
+                    now,
                     trigger_type=context.get("trigger_type", "home_assistant"),
                     trigger_summary=context.get("description"),
                     triggered_at=now,

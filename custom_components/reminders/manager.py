@@ -7,6 +7,7 @@ import logging
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from typing import Any
@@ -84,6 +85,20 @@ class ReminderValidationError(ValueError):
     """Raised when reminder input is invalid."""
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _DeliveryOutcome:
+    """One completed provider call. Only its storage write may be retried."""
+
+    reminder_id: str
+    claim: Occurrence
+    result: DeliveryResult
+    completed_at: datetime
+    suppressed: tuple[str, ...]
+    ack_required: bool
+    historical: bool = False
+    attempt: EscalationAttempt | None = None
+
+
 class ReminderManager:
     """Own reminder state, persistence, scheduling, history, and delivery."""
 
@@ -105,6 +120,7 @@ class ReminderManager:
         self._scheduled_for: datetime | None = None
         self._scheduler_retry_at: datetime | None = None
         self._scheduler_failures = 0
+        self._pending_results: set[_DeliveryOutcome] = set()
         # The limit applies across overlapping timer callbacks and due-now edits.
         self._delivery_slots = asyncio.Semaphore(4)
         self._retry_slots = asyncio.Semaphore(2)
@@ -164,6 +180,7 @@ class ReminderManager:
         """Cancel callbacks and stop this manager."""
         async with self._lock:
             self._unloaded = True
+            self._pending_results.clear()
             self._cancel_timer()
             for cancel in self._trigger_duration_timers.values():
                 cancel()
@@ -1814,9 +1831,9 @@ class ReminderManager:
                 return "inactive"
             expired = occurrence.expires_at is not None and now >= occurrence.expires_at
             if not expired:
-                activated = occurrence.updated(
-                    status=OccurrenceStatus.DELIVERING,
-                    claimed_at=now,
+                activated = _claim_occurrence(
+                    occurrence,
+                    now,
                     trigger_type=deliver_when.type.value,
                     trigger_summary=current.deliver_when_summary,
                     triggered_at=now,
@@ -2019,9 +2036,9 @@ class ReminderManager:
                 ):
                     outcome = "inactive"
                 else:
-                    occurrence = _new_occurrence(now).updated(
-                        status=OccurrenceStatus.DELIVERING,
-                        claimed_at=now,
+                    occurrence = _claim_occurrence(
+                        _new_occurrence(now),
+                        now,
                         trigger_type=trigger.type.value,
                         trigger_summary=current.trigger_summary,
                         triggered_at=now,
@@ -2800,11 +2817,7 @@ class ReminderManager:
                                 scheduled_due=reminder.scheduled_due or reminder.due,
                             )
                             history.append(occurrence)
-                        occurrence = occurrence.updated(
-                            status=OccurrenceStatus.DELIVERING,
-                            claimed_at=effective_now,
-                            retry_delivery=False,
-                        )
+                        occurrence = _claim_occurrence(occurrence, effective_now)
                         history = _replace_occurrence(history, occurrence)
                         candidate[reminder.id] = reminder.updated(
                             status=ReminderStatus.DELIVERING,
@@ -2964,13 +2977,7 @@ class ReminderManager:
                     and preferences.require_acknowledgement
                 )
             )
-            token = item.notification_action_token or secrets.token_urlsafe(24)
-            claimed_item = item.updated(
-                status=OccurrenceStatus.DELIVERING,
-                claimed_at=effective_now,
-                notification_action_token=token,
-                retry_delivery=False,
-            )
+            claimed_item = _claim_occurrence(item, effective_now)
             claimed = reminder.updated(
                 occurrence_history=tuple(
                     _replace_occurrence(list(reminder.occurrence_history), claimed_item)
@@ -2983,7 +2990,7 @@ class ReminderManager:
         delivery_reminder = claimed.updated(
             current_occurrence_id=occurrence_id,
             notification_actions=_notification_actions(
-                token,
+                claimed_item.notification_action_token,
                 ack_required,
                 claimed.allow_manual_completion,
                 claimed.external_actions,
@@ -2993,70 +3000,17 @@ class ReminderManager:
         result = await self._async_dispatch_filtered(
             delivery_reminder, permitted, denied
         )
-        effective_now = max(effective_now, dt_util.utcnow())
-        stale_delivery = False
-        async with self._lock:
-            current = self._reminders.get(reminder_id)
-            occurrence = (
-                _find_occurrence(current, occurrence_id)
-                if current is not None
-                else None
+        await self._async_finish_delivery(
+            _DeliveryOutcome(
+                reminder_id,
+                claimed_item,
+                result,
+                max(effective_now, dt_util.utcnow()),
+                suppressed,
+                ack_required,
+                historical=True,
             )
-            if (
-                self._unloaded
-                or current is None
-                or occurrence is None
-                or occurrence.status is not OccurrenceStatus.DELIVERING
-                or occurrence.notification_action_token != token
-            ):
-                stale_delivery = True
-            else:
-                status = (
-                    OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-                    if result.succeeded and ack_required
-                    else (
-                        OccurrenceStatus.DELIVERED
-                        if result.succeeded
-                        else OccurrenceStatus.FAILED
-                    )
-                )
-                finished = occurrence.updated(
-                    status=status,
-                    delivered_at=effective_now if result.succeeded else None,
-                    succeeded_channels=result.succeeded,
-                    failed_channels=result.failed_channels,
-                    delivery_errors=result.errors,
-                    suppressed_channels=suppressed,
-                    acknowledgement_required=ack_required,
-                    next_escalation_at=(
-                        effective_now
-                        + timedelta(minutes=current.escalation.initial_delay_minutes)
-                        if current.escalation is not None
-                        and occurrence.updated(status=status).can_escalate(
-                            current.escalation
-                        )
-                        else None
-                    ),
-                )
-                history = _replace_occurrence(
-                    list(current.occurrence_history), finished
-                )
-                updated = prune_history(
-                    current.updated(
-                        occurrence_history=tuple(history), updated_at=effective_now
-                    ),
-                    preferences,
-                    effective_now,
-                )
-                candidate = dict(self._reminders)
-                candidate[reminder_id] = updated
-                await self._async_persist_state(candidate, self._users)
-        if stale_delivery:
-            await async_finalize_persistent_delivery_cleanup(
-                self._hass, reminder_id, occurrence_id
-            )
-            return
-        self._notify_changed({claimed.user_id})
+        )
 
     async def _async_deliver_escalation(
         self, reminder_id: str, occurrence_id: str, effective_now: datetime
@@ -3130,55 +3084,17 @@ class ReminderManager:
         )
         # A provider may take longer than the entire repeat interval. Space
         # the next attempt from completion, even when other timers have fired.
-        effective_now = max(effective_now, dt_util.utcnow())
-        async with self._lock:
-            current = self._reminders.get(reminder_id)
-            found = _find_occurrence(current, occurrence_id) if current else None
-            resolved = (
-                found is None
-                or found.status is not OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        await self._async_finish_delivery(
+            _DeliveryOutcome(
+                reminder_id,
+                claimed,
+                result,
+                max(effective_now, dt_util.utcnow()),
+                suppressed,
+                True,
+                attempt=attempt,
             )
-            if (
-                not self._unloaded
-                and current is not None
-                and found is not None
-                and found.escalation_history
-                and found.escalation_history[-1] is attempt
-            ):
-                finished = EscalationAttempt(
-                    number=attempt.number,
-                    attempted_at=attempt.attempted_at,
-                    succeeded_channels=result.succeeded,
-                    failed_channels=result.failed_channels,
-                    delivery_errors=result.errors,
-                    suppressed_channels=suppressed,
-                )
-                updated = found.updated(
-                    escalation_history=(*found.escalation_history[:-1], finished),
-                )
-                escalation = current.escalation
-                if (
-                    updated.next_escalation_at is None
-                    and escalation is not None
-                    and updated.can_escalate(escalation)
-                ):
-                    updated = updated.updated(
-                        next_escalation_at=effective_now
-                        + timedelta(minutes=escalation.repeat_minutes)
-                    )
-                candidate = dict(self._reminders)
-                candidate[reminder_id] = current.updated(
-                    occurrence_history=tuple(
-                        _replace_occurrence(list(current.occurrence_history), updated)
-                    ),
-                    updated_at=effective_now,
-                )
-                await self._async_persist_state(candidate, self._users)
-        if resolved:
-            await async_finalize_persistent_delivery_cleanup(
-                self._hass, reminder_id, occurrence_id
-            )
-        self._notify_changed({reminder.user_id})
+        )
 
     async def _async_process_trigger_temporal(self, now: datetime) -> None:
         """Apply exact availability, snooze, and expiry boundaries."""
@@ -3253,17 +3169,6 @@ class ReminderManager:
             occurrence = _find_occurrence(claimed, claimed.current_occurrence_id)
             if occurrence is None:
                 raise ReminderValidationError("Active occurrence history is missing")
-            if occurrence.notification_action_token is None:
-                occurrence = occurrence.updated(
-                    notification_action_token=secrets.token_urlsafe(24)
-                )
-                history = _replace_occurrence(
-                    list(claimed.occurrence_history), occurrence
-                )
-                claimed = claimed.updated(occurrence_history=tuple(history))
-                candidate = dict(self._reminders)
-                candidate[reminder_id] = claimed
-                await self._async_persist_state(candidate, self._users)
             delivery_reminder = claimed.updated(
                 notification_actions=_notification_actions(
                     occurrence.notification_action_token,
@@ -3276,146 +3181,63 @@ class ReminderManager:
         result = await self._async_deliver_with_current_permissions(
             delivery_reminder, delivery_policy
         )
-        effective_now = max(effective_now, dt_util.utcnow())
-        stale_delivery = False
+        await self._async_finish_delivery(
+            _DeliveryOutcome(
+                reminder_id,
+                occurrence,
+                result,
+                max(effective_now, dt_util.utcnow()),
+                suppressed,
+                ack_required,
+            )
+        )
+
+    async def _async_finish_delivery(
+        self, outcome: _DeliveryOutcome, *, retry: bool = False
+    ) -> None:
+        """Apply a known outcome to the latest state without replaying the send."""
+        reminder_id = outcome.reminder_id
+        occurrence_id = outcome.claim.id
         async with self._lock:
+            if retry and outcome not in self._pending_results:
+                return
             current = self._reminders.get(reminder_id)
-            if (
-                self._unloaded
-                or current is None
-                or current.status is not ReminderStatus.DELIVERING
-                or current.current_occurrence_id != claimed.current_occurrence_id
-            ):
-                stale_delivery = True
-                occurrence = None
-            else:
-                occurrence = _find_occurrence(current, current.current_occurrence_id)
-                if occurrence is None:
-                    raise ReminderValidationError(
-                        "Active occurrence history is missing"
-                    )
-                if result.succeeded:
-                    occurrence_status = (
-                        OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-                        if ack_required
-                        else OccurrenceStatus.DELIVERED
-                    )
-                else:
-                    occurrence_status = OccurrenceStatus.FAILED
-                finished = occurrence.updated(
-                    status=occurrence_status,
-                    delivered_at=effective_now if result.succeeded else None,
-                    succeeded_channels=result.succeeded,
-                    failed_channels=result.failed_channels,
-                    delivery_errors=result.errors,
-                    suppressed_channels=suppressed,
-                    acknowledgement_required=ack_required,
-                    next_escalation_at=(
-                        effective_now
-                        + timedelta(minutes=current.escalation.initial_delay_minutes)
-                        if result.succeeded and ack_required and current.escalation
-                        else None
-                    ),
-                )
-                history = _replace_occurrence(
-                    list(current.occurrence_history), finished
-                )
-                occurrence_reminder_status = _reminder_status(occurrence_status)
-                if current.recurrence is not None:
-                    scheduled_due = current.scheduled_due or occurrence.scheduled_due
-                    next_due = next_due_after(
-                        current.recurrence, max(effective_now, scheduled_due)
-                    )
-                    if next_due is not None:
-                        next_item = _new_occurrence(next_due)
-                        history.append(next_item)
-                        updated = current.updated(
-                            status=ReminderStatus.PENDING,
-                            due=next_due,
-                            scheduled_due=next_due,
-                            current_occurrence_id=next_item.id,
-                            current_occurrence_number=occurrence_number(
-                                current.recurrence, next_due
-                            ),
-                            last_occurrence_due=scheduled_due,
-                            last_occurrence_status=occurrence_reminder_status,
-                            delivered_at=(
-                                effective_now
-                                if result.succeeded
-                                else current.delivered_at
-                            ),
-                            delivery_errors=result.errors,
-                            occurrence_history=tuple(history),
-                            updated_at=effective_now,
-                        )
-                    else:
-                        updated = current.updated(
-                            status=occurrence_reminder_status,
-                            last_occurrence_due=scheduled_due,
-                            last_occurrence_status=occurrence_reminder_status,
-                            delivered_at=(
-                                effective_now
-                                if result.succeeded
-                                else current.delivered_at
-                            ),
-                            delivery_errors=result.errors,
-                            occurrence_history=tuple(history),
-                            updated_at=effective_now,
-                        )
-                elif current.activation_type is ActivationType.TRIGGER:
-                    if current.repeat_policy is TriggerRepeatPolicy.ONCE:
-                        if (
-                            occurrence_status
-                            is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-                        ):
-                            status = ReminderStatus.AWAITING_ACKNOWLEDGEMENT
-                        elif occurrence_status is OccurrenceStatus.FAILED:
-                            status = ReminderStatus.FAILED
-                        else:
-                            status = ReminderStatus.COMPLETED
-                    elif (
-                        current.repeat_policy
-                        is TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT
-                        and occurrence_status
-                        is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-                    ):
-                        status = ReminderStatus.AWAITING_ACKNOWLEDGEMENT
-                    else:
-                        status = _trigger_waiting_status(
-                            effective_now, current.available_from, current.expires_at
-                        )
-                    updated = current.updated(
-                        status=status,
-                        due=None,
-                        last_occurrence_due=effective_now,
-                        last_occurrence_status=occurrence_reminder_status,
-                        delivered_at=(
-                            effective_now if result.succeeded else current.delivered_at
-                        ),
-                        delivery_errors=result.errors,
-                        occurrence_history=tuple(history),
-                        updated_at=effective_now,
-                    )
-                else:
-                    updated = current.updated(
-                        status=occurrence_reminder_status,
-                        delivered_at=effective_now if result.succeeded else None,
-                        delivery_errors=result.errors,
-                        occurrence_history=tuple(history),
-                        updated_at=effective_now,
-                    )
-                updated = prune_history(updated, preferences, effective_now)
+            item = _find_occurrence(current, occurrence_id) if current else None
+            updated = (
+                _record_outcome(current, item, outcome)
+                if not self._unloaded and current is not None and item is not None
+                else None
+            )
+            if updated is not None:
                 candidate = dict(self._reminders)
                 candidate[reminder_id] = updated
-                await self._async_persist_state(candidate, self._users)
+                try:
+                    await self._async_persist_state(candidate, self._users)
+                except Exception:
+                    # An event-triggered delivery may have no other timer. Keep
+                    # the durable claim intact and arm the same bounded retry
+                    # used by the timed scheduler.
+                    self._pending_results.add(outcome)
+                    if self._scheduler_retry_at is None:
+                        self._scheduler_retry_at = dt_util.utcnow() + timedelta(
+                            seconds=5
+                        )
+                        self._reschedule(force=True)
+                    raise
                 self._reschedule(force=True)
-        if stale_delivery:
+            self._pending_results.discard(outcome)
+        if updated is None or (
+            outcome.attempt is not None
+            and item is not None
+            and item.status is not OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        ):
             await async_finalize_persistent_delivery_cleanup(
-                self._hass, reminder_id, claimed.current_occurrence_id
+                self._hass, reminder_id, occurrence_id
             )
-            return
-        self._notify_changed({claimed.user_id})
-        await self._trigger_registry.async_sync(self._reminders.values())
+        if updated is not None:
+            self._notify_changed({updated.user_id})
+            if outcome.attempt is None and not outcome.historical:
+                await self._trigger_registry.async_sync(self._reminders.values())
 
     def _delivery_plan(
         self,
@@ -3615,10 +3437,24 @@ class ReminderManager:
         self._timer_token = None
         self._unsub_timer = None
         self._scheduled_for = None
-        self._scheduler_retry_at = None
         effective_now = max(now, dt_util.utcnow())
+        retry_due = (
+            self._scheduler_retry_at is None
+            or self._scheduler_retry_at <= effective_now
+        )
         try:
+            failure = None
+            if retry_due:
+                self._scheduler_retry_at = None
+                for outcome in tuple(self._pending_results):
+                    try:
+                        await self._async_finish_delivery(outcome, retry=True)
+                    except Exception as err:
+                        # Keep independent sends and other pending writes moving.
+                        failure = err
             await self._async_process_due(effective_now)
+            if failure is not None:
+                raise failure
         except Exception:
             # Cover native gates, expiry and retries before the timed claim
             # loop as well as that loop's own persistence errors.
@@ -3632,7 +3468,8 @@ class ReminderManager:
                     self._reschedule(force=True)
             raise
         else:
-            self._scheduler_failures = 0
+            if retry_due and self._scheduler_retry_at is None:
+                self._scheduler_failures = 0
 
     def _cancel_timer(self) -> None:
         self._timer_token = None
@@ -4199,6 +4036,155 @@ def _coerce_time(value: time | str) -> time:
             "Quiet-hours times must be local wall-clock times"
         )
     return parsed.replace(second=0, microsecond=0)
+
+
+def _claim_occurrence(
+    occurrence: Occurrence, now: datetime, **changes: Any
+) -> Occurrence:
+    """Persist the action token in the claim itself, including on legacy rows."""
+    return occurrence.updated(
+        status=OccurrenceStatus.DELIVERING,
+        claimed_at=now,
+        notification_action_token=occurrence.notification_action_token
+        or secrets.token_urlsafe(24),
+        retry_delivery=False,
+        **changes,
+    )
+
+
+def _record_outcome(
+    current: Reminder, occurrence: Occurrence, outcome: _DeliveryOutcome
+) -> Reminder | None:
+    """Resolve the exact claim, preserving subsequent changes to other rows."""
+    effective_now = outcome.completed_at
+    updated_at = max(current.updated_at, effective_now)
+    result = outcome.result
+    suppressed = outcome.suppressed
+    if (attempt := outcome.attempt) is not None:
+        if (
+            not occurrence.escalation_history
+            or occurrence.escalation_history[-1] is not attempt
+        ):
+            return None
+        finished_attempt = EscalationAttempt(
+            number=attempt.number,
+            attempted_at=attempt.attempted_at,
+            succeeded_channels=result.succeeded,
+            failed_channels=result.failed_channels,
+            delivery_errors=result.errors,
+            suppressed_channels=suppressed,
+        )
+        repeated = occurrence.updated(
+            escalation_history=(*occurrence.escalation_history[:-1], finished_attempt),
+        )
+        escalation = current.escalation
+        if (
+            repeated.next_escalation_at is None
+            and escalation is not None
+            and repeated.can_escalate(escalation)
+        ):
+            repeated = repeated.updated(
+                next_escalation_at=effective_now
+                + timedelta(minutes=escalation.repeat_minutes)
+            )
+        return current.updated(
+            occurrence_history=tuple(
+                _replace_occurrence(list(current.occurrence_history), repeated)
+            ),
+            updated_at=updated_at,
+        )
+
+    if (
+        occurrence.status is not OccurrenceStatus.DELIVERING
+        or occurrence.notification_action_token
+        != outcome.claim.notification_action_token
+        or occurrence.claimed_at != outcome.claim.claimed_at
+        or (
+            not outcome.historical
+            and (
+                current.status is not ReminderStatus.DELIVERING
+                or current.current_occurrence_id != occurrence.id
+            )
+        )
+    ):
+        return None
+    ack_required = outcome.ack_required
+    if result.succeeded:
+        occurrence_status = (
+            OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            if ack_required
+            else OccurrenceStatus.DELIVERED
+        )
+    else:
+        occurrence_status = OccurrenceStatus.FAILED
+    finished = occurrence.updated(
+        status=occurrence_status,
+        delivered_at=effective_now if result.succeeded else None,
+        succeeded_channels=result.succeeded,
+        failed_channels=result.failed_channels,
+        delivery_errors=result.errors,
+        suppressed_channels=suppressed,
+        acknowledgement_required=ack_required,
+        next_escalation_at=(
+            effective_now + timedelta(minutes=current.escalation.initial_delay_minutes)
+            if current.escalation is not None
+            and occurrence.updated(status=occurrence_status).can_escalate(
+                current.escalation
+            )
+            else None
+        ),
+    )
+    history = _replace_occurrence(list(current.occurrence_history), finished)
+    if outcome.historical:
+        return current.updated(occurrence_history=tuple(history), updated_at=updated_at)
+    updated = current.updated(
+        status=_reminder_status(occurrence_status),
+        delivered_at=effective_now if result.succeeded else current.delivered_at,
+        delivery_errors=result.errors,
+        occurrence_history=tuple(history),
+        updated_at=updated_at,
+    )
+    if current.recurrence is not None:
+        scheduled_due = current.scheduled_due or occurrence.scheduled_due
+        updated = updated.updated(
+            last_occurrence_due=scheduled_due,
+            last_occurrence_status=updated.status,
+        )
+        next_due = next_due_after(current.recurrence, max(effective_now, scheduled_due))
+        if next_due is None:
+            return updated
+        next_item = _new_occurrence(next_due)
+        return updated.updated(
+            status=ReminderStatus.PENDING,
+            due=next_due,
+            scheduled_due=next_due,
+            current_occurrence_id=next_item.id,
+            current_occurrence_number=occurrence_number(current.recurrence, next_due),
+            occurrence_history=(*history, next_item),
+        )
+    if current.activation_type is ActivationType.TRIGGER:
+        if current.repeat_policy is TriggerRepeatPolicy.ONCE:
+            status = (
+                ReminderStatus.COMPLETED
+                if occurrence_status is OccurrenceStatus.DELIVERED
+                else updated.status
+            )
+        elif (
+            current.repeat_policy is TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT
+            and occurrence_status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        ):
+            status = ReminderStatus.AWAITING_ACKNOWLEDGEMENT
+        else:
+            status = _trigger_waiting_status(
+                effective_now, current.available_from, current.expires_at
+            )
+        return updated.updated(
+            status=status,
+            due=None,
+            last_occurrence_due=effective_now,
+            last_occurrence_status=updated.status,
+        )
+    return updated
 
 
 def _new_occurrence(
