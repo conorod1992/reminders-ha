@@ -303,6 +303,9 @@ def deserialize_storage(
                     reminder = reminder.updated(status=ReminderStatus.PENDING)
             if reminder.recurrence and reminder.scheduled_due is None:
                 reminder = reminder.updated(scheduled_due=reminder.due)
+            if reminder.paused and reminder.status is ReminderStatus.PENDING:
+                # Older snooze requests could leave a paused series pending.
+                reminder = reminder.updated(status=ReminderStatus.PAUSED, due=None)
             reminders[reminder_id] = reminder
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as err:
             _LOGGER.error("Skipping malformed stored reminder %s: %s", reminder_id, err)
@@ -320,8 +323,28 @@ def deserialize_storage(
 
 def _recover_occurrence_state(reminder: Reminder, occurrence: Occurrence) -> Occurrence:
     """Recover interrupted work and stale context waits from durable history."""
+    if (
+        occurrence.next_escalation_at is not None
+        and not occurrence.can_escalate(reminder.escalation)
+        and not any(item.in_flight for item in occurrence.escalation_history)
+    ):
+        occurrence = occurrence.updated(next_escalation_at=None)
     if occurrence.status is OccurrenceStatus.DELIVERING:
         return occurrence.updated(status=OccurrenceStatus.SCHEDULED)
+    if (
+        occurrence.status is OccurrenceStatus.WAITING_FOR_CONTEXT
+        and occurrence.id == reminder.current_occurrence_id
+        and reminder.status is ReminderStatus.PENDING
+        and reminder.due is not None
+    ):
+        # A combined due/expiry edit used to restore the previous wait.
+        return occurrence.updated(
+            status=OccurrenceStatus.SCHEDULED,
+            due=reminder.due,
+            scheduled_due=reminder.scheduled_due or reminder.due,
+            context_eligible_at=None,
+            expires_at=None,
+        )
     if (
         occurrence.status is OccurrenceStatus.WAITING_FOR_CONTEXT
         and occurrence.id != reminder.current_occurrence_id

@@ -282,6 +282,15 @@ class Occurrence:
         """Return an updated immutable occurrence."""
         return replace(self, **changes)
 
+    def can_escalate(self, policy: EscalationPolicy | None) -> bool:
+        """Only unclaimed, unresolved attempts within budget can be scheduled."""
+        return (
+            self.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            and policy is not None
+            and self.escalation_attempt_count < policy.max_attempts
+            and not any(attempt.in_flight for attempt in self.escalation_history)
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize occurrence history."""
         return {

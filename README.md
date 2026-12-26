@@ -973,6 +973,8 @@ For recurring reminders, a failed occurrence is recorded and the series advances
 
 Repeated-reminder/escalation attempts are tracked separately and use their configured repeat delay.
 
+If a timer callback fails, Reminders schedules another check after five seconds. Consecutive failures increase that delay up to five minutes. A future reminder can still wake the scheduler sooner. Paused series must be resumed before snoozing their next scheduled occurrence. Snoozing an earlier delivery preserves the repeat attempts it has already used.
+
 ### Isolated delivery and rule health
 
 When several reminders become due at once, delivery attempts run with bounded concurrency rather than allowing one slow notification provider to delay every other reminder. Independent channels and phone destinations are likewise isolated, with timeouts, partial-failure reporting, and deterministic result ordering.

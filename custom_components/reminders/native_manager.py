@@ -236,6 +236,7 @@ class NativeReminderManager(ReminderManager):
             reminder
             for reminder in tuple(self._reminders.values())
             if reminder.activation_type is ActivationType.TIME
+            and not reminder.paused
             and reminder.status is ReminderStatus.PENDING
             and reminder.due is not None
             and reminder.due <= effective_now
