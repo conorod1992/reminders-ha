@@ -987,6 +987,8 @@ If Home Assistant temporarily cannot check delivery permissions, Reminders waits
 
 If the notification provider returns a result and saving it fails, Reminders keeps that result in memory and retries the write. It checks the current occurrence again before saving, so a later dismissal or deletion still takes effect.
 
+If a delivery task is cancelled, Reminders requeues notifications still waiting for a worker or a permission check. It saves results that already came back. A send interrupted inside the provider has an unknown outcome and stays claimed until the integration reloads or Home Assistant restarts.
+
 Reloading the integration gives pending results one final save attempt and waits for delayed cooldown writes to finish. Cancelling an edit while it is queued discards it. Once a disk write has begun, Reminders waits for its result and keeps a successful change in memory and on disk.
 
 If Home Assistant restarts during delivery, that claim is recovered and retried for both timed and triggered reminders.

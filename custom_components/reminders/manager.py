@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -121,7 +122,7 @@ class ReminderManager:
         self._scheduler_retry_at: datetime | None = None
         self._scheduler_failures = 0
         self._pending_results: set[_DeliveryOutcome] = set()
-        self._pending_permission_checks: set[tuple[str, str]] = set()
+        self._unsent_claims: set[tuple[str, str]] = set()
         # The limit applies across overlapping timer callbacks and due-now edits.
         self._delivery_slots = asyncio.Semaphore(4)
         self._retry_slots = asyncio.Semaphore(2)
@@ -189,7 +190,7 @@ class ReminderManager:
                     _LOGGER.exception("Unable to save delivery results on unload")
             self._unloaded = True
             self._pending_results.clear()
-            self._pending_permission_checks.clear()
+            self._unsent_claims.clear()
             self._cancel_timer()
             for cancel in self._trigger_duration_timers.values():
                 cancel()
@@ -941,13 +942,13 @@ class ReminderManager:
             unsent = (reminder_id, reminder.current_occurrence_id or "")
             if (
                 reminder.status is ReminderStatus.DELIVERING
-                and unsent not in self._pending_permission_checks
+                and unsent not in self._unsent_claims
             ):
                 raise ReminderValidationError("Reminder is currently being delivered")
             candidate = dict(self._reminders)
             del candidate[reminder_id]
             await self._async_persist_state(candidate, self._users)
-            self._pending_permission_checks.discard(unsent)
+            self._unsent_claims.discard(unsent)
             self._reschedule(force=True)
         self._cancel_trigger_duration_timers(reminder_id)
         await self._trigger_registry.async_sync(self._reminders.values())
@@ -2636,7 +2637,7 @@ class ReminderManager:
         repeats: list[tuple[str, str]] = []
         snoozes: list[tuple[str, str]] = []
         due: list[Reminder] = []
-        claims: list[tuple[str, str]] = []
+        ready: deque[tuple[str, str]] = deque()
         # Recheck observation permissions when due, not only at creation.
         # This must happen outside the manager lock because user lookup is async.
         forbidden_context_ids: set[str] = set()
@@ -2848,7 +2849,6 @@ class ReminderManager:
                             )
                             history.append(occurrence)
                         occurrence = _claim_occurrence(occurrence, effective_now)
-                        claims.append((reminder.id, occurrence.id))
                         history = _replace_occurrence(history, occurrence)
                         candidate[reminder.id] = reminder.updated(
                             status=ReminderStatus.DELIVERING,
@@ -2857,9 +2857,14 @@ class ReminderManager:
                             updated_at=effective_now,
                         )
                     await self._async_persist_state(candidate, self._users)
+                    # Only committed claims can be retried if this pass stops.
+                    for reminder in due:
+                        occurrence_id = candidate[reminder.id].current_occurrence_id
+                        assert occurrence_id is not None
+                        ready.append((reminder.id, occurrence_id))
                 if self._scheduler_retry_at is None:
-                    claims.extend(self._pending_permission_checks)
-                    self._pending_permission_checks.clear()
+                    ready.extend(self._unsent_claims)
+                    self._unsent_claims.clear()
                 for when, key, snoozed in self._secondary_deadlines():
                     if when <= effective_now:
                         reserved.add(key)
@@ -2882,10 +2887,12 @@ class ReminderManager:
                 self._notify_changed(owners)
                 await self._trigger_registry.async_sync(self._reminders.values())
             await self._async_run_due_workers(
-                effective_now, claims, repeats, snoozes, reserved
+                effective_now, ready, repeats, snoozes, reserved
             )
         finally:
             async with self._lock:
+                for key in ready:
+                    self._retry_unsent_claim(*key)
                 self._queued_retries.difference_update(reserved)
                 self._reschedule(force=True)
 
@@ -2910,25 +2917,31 @@ class ReminderManager:
     async def _async_run_due_workers(
         self,
         now: datetime,
-        claims: list[tuple[str, str]],
+        ready: deque[tuple[str, str]],
         repeats: list[tuple[str, str]],
         snoozes: list[tuple[str, str]],
         reserved: set[tuple[str, str]],
     ) -> None:
         """Share four provider slots while reserving capacity for first sends."""
-        pending = iter(claims)
         failures: list[Exception] = []
 
         async def first_deliveries() -> None:
-            for reminder_id, occurrence_id in pending:
-                try:
-                    async with self._delivery_slots:
+            while ready:
+                async with self._delivery_slots:
+                    # Cancellation while waiting for a slot must leave the
+                    # claim available to the pass's cleanup, not lose it.
+                    if not ready:
+                        return
+                    reminder_id, occurrence_id = ready.popleft()
+                    try:
                         await self._async_deliver_claimed(
                             reminder_id, max(now, dt_util.utcnow()), occurrence_id
                         )
-                except Exception as err:
-                    _LOGGER.exception("Unable to finalize due reminder %s", reminder_id)
-                    failures.append(err)
+                    except Exception as err:
+                        _LOGGER.exception(
+                            "Unable to finalize due reminder %s", reminder_id
+                        )
+                        failures.append(err)
 
         async def retries(
             jobs: list[tuple[str, str]],
@@ -2951,13 +2964,17 @@ class ReminderManager:
                     self._queued_retries.remove(key)
                     self._reschedule(force=True)
 
-        workers = [first_deliveries() for _ in range(min(len(claims), 4))]
+        workers = [first_deliveries() for _ in range(min(len(ready), 4))]
         if repeats:
             workers.append(retries(repeats, self._async_deliver_escalation))
         if snoozes:
             workers.append(retries(snoozes, self._async_deliver_snoozed_retry))
         if workers:
-            await asyncio.gather(*workers)
+            # One cancelled provider must not release other workers' queues
+            # while those workers still own them.
+            for result in await asyncio.gather(*workers, return_exceptions=True):
+                if isinstance(result, BaseException):
+                    raise result
         if failures:
             # Finish unrelated work before propagating a failed durable write.
             raise failures[0]
@@ -3169,43 +3186,50 @@ class ReminderManager:
         effective_now: datetime,
         occurrence_id: str | None = None,
     ) -> None:
-        async with self._lock:
-            claimed = self._reminders.get(reminder_id)
-            if (
-                self._unloaded
-                or claimed is None
-                or claimed.paused
-                or claimed.status is not ReminderStatus.DELIVERING
-                or (
-                    occurrence_id is not None
-                    and claimed.current_occurrence_id != occurrence_id
+        try:
+            async with self._lock:
+                claimed = self._reminders.get(reminder_id)
+                if (
+                    self._unloaded
+                    or claimed is None
+                    or claimed.paused
+                    or claimed.status is not ReminderStatus.DELIVERING
+                    or (
+                        occurrence_id is not None
+                        and claimed.current_occurrence_id != occurrence_id
+                    )
+                ):
+                    return
+                preferences = self._users.get(claimed.user_id, UserPreferences())
+                policy = claimed.delivery_policy or preferences.default_delivery_policy
+                delivery_policy, suppressed = self._delivery_plan(
+                    claimed, policy, preferences, effective_now
                 )
-            ):
-                return
-            preferences = self._users.get(claimed.user_id, UserPreferences())
-            policy = claimed.delivery_policy or preferences.default_delivery_policy
-            delivery_policy, suppressed = self._delivery_plan(
-                claimed, policy, preferences, effective_now
-            )
-            ack_required = (
-                claimed.acknowledgement_policy is AcknowledgementPolicy.REQUIRED
-                or (
-                    claimed.acknowledgement_policy is AcknowledgementPolicy.DEFAULT
-                    and preferences.require_acknowledgement
+                ack_required = (
+                    claimed.acknowledgement_policy is AcknowledgementPolicy.REQUIRED
+                    or (
+                        claimed.acknowledgement_policy is AcknowledgementPolicy.DEFAULT
+                        and preferences.require_acknowledgement
+                    )
                 )
-            )
-            occurrence = _find_occurrence(claimed, claimed.current_occurrence_id)
-            if occurrence is None:
-                raise ReminderValidationError("Active occurrence history is missing")
-            delivery_reminder = claimed.updated(
-                notification_actions=_notification_actions(
-                    occurrence.notification_action_token,
-                    ack_required,
-                    claimed.allow_manual_completion,
-                    claimed.external_actions,
-                    occurrence.external_action_id,
+                occurrence = _find_occurrence(claimed, claimed.current_occurrence_id)
+                if occurrence is None:
+                    raise ReminderValidationError(
+                        "Active occurrence history is missing"
+                    )
+                delivery_reminder = claimed.updated(
+                    notification_actions=_notification_actions(
+                        occurrence.notification_action_token,
+                        ack_required,
+                        claimed.allow_manual_completion,
+                        claimed.external_actions,
+                        occurrence.external_action_id,
+                    )
                 )
-            )
+        except asyncio.CancelledError:
+            if occurrence_id is not None:
+                self._retry_unsent_claim(reminder_id, occurrence_id)
+            raise
         result = await self._async_deliver_with_current_permissions(
             delivery_reminder, delivery_policy
         )
@@ -3226,30 +3250,30 @@ class ReminderManager:
         """Apply a known outcome to the latest state without replaying the send."""
         reminder_id = outcome.reminder_id
         occurrence_id = outcome.claim.id
-        async with self._lock:
-            if retry and outcome not in self._pending_results:
-                return
-            current = self._reminders.get(reminder_id)
-            item = _find_occurrence(current, occurrence_id) if current else None
-            updated = (
-                _record_outcome(current, item, outcome)
-                if not self._unloaded and current is not None and item is not None
-                else None
-            )
-            if updated is not None:
-                candidate = dict(self._reminders)
-                candidate[reminder_id] = updated
-                try:
+        try:
+            async with self._lock:
+                if retry and outcome not in self._pending_results:
+                    return
+                current = self._reminders.get(reminder_id)
+                item = _find_occurrence(current, occurrence_id) if current else None
+                updated = (
+                    _record_outcome(current, item, outcome)
+                    if not self._unloaded and current is not None and item is not None
+                    else None
+                )
+                if updated is not None:
+                    candidate = dict(self._reminders)
+                    candidate[reminder_id] = updated
                     await self._async_persist_state(candidate, self._users)
-                except Exception:
-                    # An event-triggered delivery may have no other timer. Keep
-                    # the durable claim intact and arm the same bounded retry
-                    # used by the timed scheduler.
-                    self._pending_results.add(outcome)
-                    self._schedule_claim_retry()
-                    raise
-                self._reschedule(force=True)
-            self._pending_results.discard(outcome)
+                    self._reschedule(force=True)
+                self._pending_results.discard(outcome)
+        except Exception, asyncio.CancelledError:
+            # A completed provider result is known even if cancellation
+            # happened while waiting to acquire the lock for its write.
+            if not self._unloaded:
+                self._pending_results.add(outcome)
+                self._schedule_claim_retry()
+            raise
         if updated is None or (
             outcome.attempt is not None
             and item is not None
@@ -3262,6 +3286,18 @@ class ReminderManager:
             self._notify_changed({updated.user_id})
             if outcome.attempt is None and not outcome.historical:
                 await self._trigger_registry.async_sync(self._reminders.values())
+
+    def _retry_unsent_claim(self, reminder_id: str, occurrence_id: str) -> None:
+        """Recheck a specific committed claim that never reached a provider."""
+        current = self._reminders.get(reminder_id)
+        if (
+            not self._unloaded
+            and current is not None
+            and current.status is ReminderStatus.DELIVERING
+            and current.current_occurrence_id == occurrence_id
+        ):
+            self._unsent_claims.add((reminder_id, occurrence_id))
+            self._schedule_claim_retry()
 
     def _schedule_claim_retry(self) -> None:
         """Ensure an event-only claim also gets a wake-up after failure."""
@@ -3324,15 +3360,9 @@ class ReminderManager:
             permitted, denied = await async_filter_delivery_policy_permissions(
                 self._hass, reminder.user_id, policy
             )
-        except Exception:
-            # Only a failed lookup is safe to retry here. A denial is a
-            # result, and a provider may already have sent once invoked.
-            async with self._lock:
-                if not self._unloaded and reminder.current_occurrence_id is not None:
-                    self._pending_permission_checks.add(
-                        (reminder.id, reminder.current_occurrence_id)
-                    )
-                    self._schedule_claim_retry()
+        except Exception, asyncio.CancelledError:
+            if reminder.current_occurrence_id is not None:
+                self._retry_unsent_claim(reminder.id, reminder.current_occurrence_id)
             raise
         if reminder.current_occurrence_id is not None:
             current = self._reminders.get(reminder.id)
@@ -3502,17 +3532,29 @@ class ReminderManager:
             await self._async_process_due(effective_now)
             if failure is not None:
                 raise failure
-        except Exception:
+        except (Exception, asyncio.CancelledError) as err:
             # Cover native gates, expiry and retries before the timed claim
             # loop as well as that loop's own persistence errors.
             async with self._lock:
-                if not self._unloaded:
-                    self._scheduler_failures += 1
-                    delay = min(300, 5 * 2 ** min(self._scheduler_failures - 1, 6))
-                    self._scheduler_retry_at = max(
-                        effective_now, dt_util.utcnow()
-                    ) + timedelta(seconds=delay)
-                    self._reschedule(force=True)
+                if self._unloaded:
+                    raise
+                if isinstance(err, asyncio.CancelledError):
+                    # Preserve a timer already restored by the workers. An
+                    # interrupted provider alone has no safe work to retry.
+                    if self._scheduled_for is not None:
+                        raise
+                    if not (
+                        self._pending_results
+                        or self._unsent_claims
+                        or self._timer_deadlines()
+                    ):
+                        raise
+                self._scheduler_failures += 1
+                delay = min(300, 5 * 2 ** min(self._scheduler_failures - 1, 6))
+                self._scheduler_retry_at = max(
+                    effective_now, dt_util.utcnow()
+                ) + timedelta(seconds=delay)
+                self._reschedule(force=True)
             raise
         else:
             if retry_due and self._scheduler_retry_at is None:

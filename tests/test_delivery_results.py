@@ -1,5 +1,6 @@
 """Recovery of known provider outcomes when the result write fails."""
 
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -352,3 +353,225 @@ async def test_old_access_retry_cannot_send_a_new_activation_twice(env, monkeypa
     assert [r.current_occurrence_id for r, _ in env.dispatcher.calls] == [
         current.current_occurrence_id
     ]
+
+
+@pytest.mark.parametrize("stage", ["permissions", "provider", "result"])
+async def test_cancelled_batch_retries_only_safe_work(env, monkeypatch, stage):
+    """Distinguish queued, in-flight and completed sends within the same batch."""
+    manager = env.manager
+    reminders = [
+        await manager.async_create(user_id="u1", title=f"Job {n}", due=START + MIN)
+        for n in range(7)
+    ]
+    entered, writing = asyncio.Event(), asyncio.Event()
+    waiting = 0
+
+    async def hold(*args):
+        nonlocal waiting
+        waiting += 1
+        if waiting == 4:
+            entered.set()
+        if stage == "result":
+            await entered.wait()
+        else:
+            await asyncio.Event().wait()
+
+    send = env.dispatcher.async_deliver
+    save = manager._store.async_save
+
+    async def block_delivery(*args):
+        result = await send(*args)
+        await hold()
+        return result
+
+    async def hold_result(data):
+        # One write holds the lock. The three other completed providers
+        # are cancelled while waiting to acquire it.
+        if entered.is_set():
+            writing.set()
+            await asyncio.Event().wait()
+        await save(data)
+
+    with monkeypatch.context() as patch:
+        if stage == "permissions":
+            patch.setattr(
+                "custom_components.reminders.manager.async_filter_delivery_policy_permissions",
+                hold,
+            )
+        else:
+            patch.setattr(env.dispatcher, "async_deliver", block_delivery)
+        if stage == "result":
+            patch.setattr(manager._store, "async_save", hold_result)
+        task = asyncio.create_task(env.tick(MIN))
+        try:
+            signal = writing if stage == "result" else entered
+            await asyncio.wait_for(signal.wait(), 2)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    started = {r.id for r, _ in env.dispatcher.calls}
+    assert len(started) == (0 if stage == "permissions" else 4)
+    assert manager.scheduled_for == START + MIN + RETRY
+    if started:
+        with pytest.raises(ReminderValidationError, match="being delivered"):
+            await manager.async_delete(next(iter(started)))
+    await manager.async_delete(reminders[-1].id)
+    await env.tick(MIN + RETRY)
+    calls = [r.id for r, _ in env.dispatcher.calls]
+    assert sorted(calls) == sorted(r.id for r in reminders[:-1])
+    assert manager.scheduled_for is None
+    for r in reminders[:-1]:
+        current = await manager.async_get(r.id)
+        assert current.current_occurrence_id == r.current_occurrence_id
+        if r.id in started and stage == "provider":
+            # Only a restart can resolve a provider with an unknown outcome.
+            assert current.status is ReminderStatus.DELIVERING
+        else:
+            assert current.status is ReminderStatus.DELIVERED
+            assert current.delivered_at == START + MIN + (
+                RETRY if r.id not in started else timedelta()
+            )
+
+
+async def test_cancelled_batch_waiting_for_other_providers_rearms(env, monkeypatch):
+    """A worker waiting for a shared slot hasn't started the provider yet."""
+    manager = env.manager
+    for n in range(5):
+        await manager.async_create(
+            user_id="u1", title=f"Job {n}", due=START + (1 if n < 4 else 2) * MIN
+        )
+    release, full, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send = env.dispatcher.async_deliver
+    run_workers = manager._async_run_due_workers
+
+    async def block(*args):
+        result = await send(*args)
+        if len(env.dispatcher.calls) == 4:
+            full.set()
+        await release.wait()
+        return result
+
+    async def observe(now, *args):
+        if now == START + 2 * MIN:
+            queued.set()
+        await run_workers(now, *args)
+
+    monkeypatch.setattr(env.dispatcher, "async_deliver", block)
+    monkeypatch.setattr(manager, "_async_run_due_workers", observe)
+    first = asyncio.create_task(env.tick(MIN))
+    try:
+        await asyncio.wait_for(full.wait(), 2)
+        second = asyncio.create_task(env.tick(2 * MIN))
+        await asyncio.wait_for(queued.wait(), 2)
+        await asyncio.sleep(0)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+    finally:
+        release.set()
+        await first
+    assert manager.scheduled_for == START + 2 * MIN + RETRY
+    await env.tick(2 * MIN + RETRY)
+    assert (
+        len({r.id for r, _ in env.dispatcher.calls}) == len(env.dispatcher.calls) == 5
+    )
+    assert manager.scheduler_health()["outstanding_claim_count"] == 0
+
+
+async def test_cancellation_before_first_claim_keeps_deadline(env, monkeypatch):
+    manager = env.manager
+    task = await manager.async_create(
+        user_id="u1",
+        title="Parcel",
+        due=START + MIN,
+        deliver_when={"type": "state", "entity_id": "person.sam", "to": "not_home"},
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "custom_components.reminders.manager.async_trigger_permitted",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await env.tick(MIN)
+    assert (await manager.async_get(task.id)).status is ReminderStatus.PENDING
+    assert manager.scheduled_for == START + MIN + RETRY
+    await env.tick(MIN + RETRY)
+    assert [r.id for r, _ in env.dispatcher.calls] == [task.id]
+
+
+async def test_cancelled_provider_does_not_release_sibling_workers(env, monkeypatch):
+    manager = env.manager
+    for n in range(6):
+        await manager.async_create(user_id="u1", title=f"Job {n}", due=START + MIN)
+    release, full = asyncio.Event(), asyncio.Event()
+    send = env.dispatcher.async_deliver
+
+    async def block(*args):
+        result = await send(*args)
+        if len(env.dispatcher.calls) == 1:
+            raise asyncio.CancelledError
+        if len(env.dispatcher.calls) == 4:
+            full.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(env.dispatcher, "async_deliver", block)
+    task = asyncio.create_task(env.tick(MIN))
+    try:
+        await asyncio.wait_for(full.wait(), 2)
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert manager.scheduled_for is None
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert (
+        len({r.id for r, _ in env.dispatcher.calls}) == len(env.dispatcher.calls) == 6
+    )
+    assert manager.scheduler_health()["outstanding_claim_count"] == 1
+    assert manager.scheduled_for is None
+
+
+@pytest.mark.parametrize("stage", ["lock", "permissions"])
+async def test_interrupted_named_claim_rechecks_without_another_event(
+    env, monkeypatch, stage
+):
+    manager = env.manager
+    task = await manager.async_create_triggered(
+        user_id="u1", title="Parcel", trigger={"type": "named", "trigger_id": "job"}
+    )
+    with monkeypatch.context() as patch:
+        if stage == "lock":
+            deliver = manager._async_deliver_claimed
+
+            async def block(*args):
+                async with manager._lock:
+                    worker = asyncio.create_task(deliver(*args))
+                    await asyncio.sleep(0)
+                    assert not worker.done()
+                    worker.cancel()
+                    await worker
+
+            patch.setattr(manager, "_async_deliver_claimed", block)
+        else:
+            patch.setattr(
+                "custom_components.reminders.manager.async_filter_delivery_policy_permissions",
+                AsyncMock(side_effect=asyncio.CancelledError),
+            )
+        with pytest.raises(asyncio.CancelledError):
+            await manager.async_fire_named_trigger("job", user_id="u1")
+    assert not env.dispatcher.calls
+    claim = await manager.async_get(task.id)
+    assert claim.status is ReminderStatus.DELIVERING
+    assert manager.scheduled_for == START + RETRY
+    await env.tick(RETRY)
+    assert [r.current_occurrence_id for r, _ in env.dispatcher.calls] == [
+        claim.current_occurrence_id
+    ]
+    current = await manager.async_get(task.id)
+    assert current.status is ReminderStatus.COMPLETED
+    assert current.occurrence_history[0].status is OccurrenceStatus.DELIVERED
+    assert manager.scheduled_for is None
