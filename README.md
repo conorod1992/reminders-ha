@@ -402,6 +402,8 @@ If Home Assistant is offline and multiple repeating occurrences pass, Reminders 
 
 At most one representative overdue occurrence is delivered, then the recurrence advances directly to the next future scheduled occurrence.
 
+Skipping a reminder after a long snooze or wait also advances to the next future date on the original schedule. If the series has ended, it stays finished.
+
 ## Smarter reminders
 
 Advanced options allow Home Assistant state or events to affect when a reminder is delivered or when it should be considered completed.
@@ -433,6 +435,8 @@ Example:
 Before delivery, automatic completion cancels that occurrence.
 
 After delivery, it can resolve an occurrence that was still waiting for acknowledgement.
+
+**Complete when** stays active for a snoozed notification, including when a newer date has already been completed. Resolving the older notification leaves the newer date alone.
 
 ### Repeated reminders / escalation
 
@@ -979,7 +983,11 @@ Reminder creation, updates, deletion, snoozing, acknowledgement, recurrence adva
 
 Before sending a reminder, due work is persisted as `delivering`.
 
+If Home Assistant temporarily cannot check delivery permissions, Reminders waits and checks again before contacting the provider. You can delete the unsent reminder while that retry is queued. A disabled account cannot authorize entity triggers, private delivery targets or administrator-only rules.
+
 If the notification provider returns a result and saving it fails, Reminders keeps that result in memory and retries the write. It checks the current occurrence again before saving, so a later dismissal or deletion still takes effect.
+
+Reloading the integration gives pending results one final save attempt and waits for delayed cooldown writes to finish. Cancelling an edit while it is queued discards it. Once a disk write has begun, Reminders waits for its result and keeps a successful change in memory and on disk.
 
 If Home Assistant restarts during delivery, that claim is recovered and retried for both timed and triggered reminders.
 
@@ -992,6 +1000,8 @@ For recurring reminders, a failed occurrence is recorded and the series advances
 Repeated reminders track each attempt separately. Their next delay starts when the provider finishes, so a slow response cannot trigger an immediate second attempt. Wait for an active delivery to finish before transferring a reminder to another user.
 
 If a timer callback fails, Reminders schedules another check after five seconds. Consecutive failures increase that delay up to five minutes. A future reminder can still wake the scheduler sooner.
+
+If Home Assistant cannot attach a classic trigger listener, Reminders retries that listener separately. Other trigger rules and timed reminders can continue to run.
 
 Resume a paused series before snoozing its next scheduled occurrence. Snoozing a delivery preserves the repeat attempts it has already used. Snoozing an older notification leaves any newer scheduled date in place.
 

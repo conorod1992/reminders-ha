@@ -18,6 +18,8 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: echo "matrix=$(python scripts/ha_test_matrix.py)" >> "$GITHUB_OUTPUT"
 
@@ -31,6 +33,8 @@ jobs:
       matrix: ${{ fromJSON(needs.ha-versions.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -46,13 +50,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/reminders-ha/custom_components"
           cp -R custom_components/reminders "$RUNNER_TEMP/reminders-ha/custom_components/"
           printf 'default_config:\n' > "$RUNNER_TEMP/reminders-ha/configuration.yaml"
-          docker run -d --name reminders-review -p 8123:8123 -v "$RUNNER_TEMP/reminders-ha:/config" "ghcr.io/home-assistant/home-assistant:${{ matrix.homeassistant }}"
+          docker run -d --name reminders-review -p 127.0.0.1:8123:8123 -v "$RUNNER_TEMP/reminders-ha:/config" "ghcr.io/home-assistant/home-assistant:${{ matrix.homeassistant }}"
       - name: Bootstrap disposable account and integration
         env:
           HA_URL: http://localhost:8123
           HA_STORAGE_STATE: ${{ runner.temp }}/reminders-auth.json
           HA_NONADMIN_STORAGE_STATE: ${{ runner.temp }}/reminders-ordinary-auth.json
-        run: node frontend/e2e/bootstrap.mjs
+        run: |
+          umask 077
+          node frontend/e2e/bootstrap.mjs
       - name: Install browser tooling
         working-directory: frontend
         run: |

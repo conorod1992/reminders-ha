@@ -94,6 +94,20 @@ def test_release_requires_browser_matrix_on_the_same_staged_candidate() -> None:
         i for i, step in enumerate(steps) if "docker run" in step.get("run", "")
     )
     assert stage < start
+    assert "-p 127.0.0.1:8123:8123" in steps[start]["run"]
+    bootstrap = next(
+        step
+        for step in steps
+        if "node frontend/e2e/bootstrap.mjs" in step.get("run", "")
+    )
+    assert bootstrap["run"].startswith("umask 077\n")
+    for browser_job in browser["jobs"].values():
+        checkout = next(
+            step
+            for step in browser_job["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        )
+        assert checkout["with"]["persist-credentials"] is False
     assert steps[stage]["env"]["VERSION"] == "${{ inputs.release_version }}"
     assert any("npm ci" in step.get("run", "") for step in steps)
     run = next(step for step in steps if "npm run test:e2e" in step.get("run", ""))
