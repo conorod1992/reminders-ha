@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -377,7 +378,7 @@ async def async_validate_native_triggers(
     hass: HomeAssistant, configs: Iterable[dict[str, Any]]
 ) -> list[ConfigType]:
     """Validate frontend-native trigger dictionaries through HA's own pipeline."""
-    raw = [dict(item) for item in configs]
+    raw = [deepcopy(item) for item in configs]
     base = cv.TRIGGER_SCHEMA(raw)
     return await trigger_helper.async_validate_trigger_config(hass, base)
 
@@ -386,7 +387,7 @@ async def async_validate_native_conditions(
     hass: HomeAssistant, configs: Iterable[dict[str, Any]]
 ) -> list[ConfigType]:
     """Validate frontend-native condition dictionaries through HA's own pipeline."""
-    raw = [dict(item) for item in configs]
+    raw = [deepcopy(item) for item in configs]
     base = cv.CONDITIONS_SCHEMA(raw)
     validated = await condition_helper.async_validate_conditions_config(hass, base)
     result: list[ConfigType] = []

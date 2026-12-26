@@ -76,13 +76,15 @@ async def async_create_native_triggered(
     """Create and arm a triggered reminder using HA's native trigger model."""
     if not activation_triggers:
         raise ReminderValidationError("Choose at least one activation trigger")
-    _validate_native_rule_resources(
+    rules = _validate_native_rule_resources(
         activation_triggers=activation_triggers,
         completion_triggers=completion_triggers or (),
     )
-    await async_validate_native_triggers(manager._hass, activation_triggers)
-    if completion_triggers:
-        await async_validate_native_triggers(manager._hass, completion_triggers)
+    await async_validate_native_triggers(manager._hass, rules["activation_triggers"])
+    if rules["completion_triggers"]:
+        await async_validate_native_triggers(
+            manager._hass, rules["completion_triggers"]
+        )
     _validate_policy(delivery_policy)
     _validate_title(title)
     message = _validate_message(message)
@@ -109,11 +111,11 @@ async def async_create_native_triggered(
         quiet_hours_policy=quiet_hours_policy,
         activation_type=ActivationType.TRIGGER,
         trigger=None,
-        trigger_summary=_native_summary(activation_triggers),
+        trigger_summary=_native_summary(rules["activation_triggers"]),
         trigger_description=(
             trigger_description.strip() if trigger_description else None
         ),
-        activation_triggers=tuple(dict(item) for item in activation_triggers),
+        activation_triggers=rules["activation_triggers"],
         repeat_policy=repeat_policy,
         fire_if_already_matching=False,
         while_awaiting_acknowledgement=while_awaiting_acknowledgement,
@@ -121,7 +123,7 @@ async def async_create_native_triggered(
         available_from=available,
         expires_at=expiry,
         immediate_evaluated=True,
-        completion_triggers=tuple(dict(item) for item in (completion_triggers or ())),
+        completion_triggers=rules["completion_triggers"],
         escalation=escalation_policy,
         source=source,
         source_id=source_id,
@@ -163,26 +165,29 @@ async def async_update_native_triggered(
     """Update a native triggered reminder without legacy trigger CRUD."""
     if not activation_triggers:
         raise ReminderValidationError("Choose at least one activation trigger")
-    _validate_native_rule_resources(
+    rules = _validate_native_rule_resources(
         activation_triggers=activation_triggers,
         completion_triggers=completion_triggers or (),
     )
-    await async_validate_native_triggers(manager._hass, activation_triggers)
+    activation = rules["activation_triggers"]
+    await async_validate_native_triggers(manager._hass, activation)
     if completion_triggers is not None:
-        await async_validate_native_triggers(manager._hass, completion_triggers)
+        await async_validate_native_triggers(
+            manager._hass, rules["completion_triggers"]
+        )
 
     async with manager._lock:
         current = manager._require(reminder_id, expected_user_id=expected_user_id)
         if current.status is ReminderStatus.DELIVERING:
             raise ReminderValidationError("Reminder is currently being delivered")
         _validate_native_rule_resources(
-            activation_triggers=activation_triggers,
+            activation_triggers=activation,
             delivery_triggers=current.delivery_triggers,
             delivery_conditions=current.delivery_conditions,
             completion_triggers=(
                 current.completion_triggers
                 if completion_triggers is None
-                else completion_triggers
+                else rules["completion_triggers"]
             ),
         )
         if title is not None:
@@ -230,8 +235,7 @@ async def async_update_native_triggered(
         rearm = (
             current.activation_type is not ActivationType.TRIGGER
             or current.trigger is not None
-            or tuple(dict(item) for item in activation_triggers)
-            != current.activation_triggers
+            or activation != current.activation_triggers
             or (
                 repeat_policy is not None and repeat_policy is not current.repeat_policy
             )
@@ -262,8 +266,8 @@ async def async_update_native_triggered(
         updates: dict[str, Any] = {
             "activation_type": ActivationType.TRIGGER,
             "trigger": None,
-            "trigger_summary": _native_summary(activation_triggers),
-            "activation_triggers": tuple(dict(item) for item in activation_triggers),
+            "trigger_summary": _native_summary(activation),
+            "activation_triggers": activation,
             "due": None if rearm else current.due,
             "recurrence": None,
             "scheduled_due": None if rearm else current.scheduled_due,
@@ -316,9 +320,7 @@ async def async_update_native_triggered(
                 str(trigger_description).strip() if trigger_description else None
             )
         if completion_triggers is not None:
-            updates["completion_triggers"] = tuple(
-                dict(item) for item in completion_triggers
-            )
+            updates["completion_triggers"] = rules["completion_triggers"]
             updates["complete_when"] = None
             updates["complete_when_summary"] = None
             updates["trigger_duration_waits"] = tuple(

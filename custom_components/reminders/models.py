@@ -441,7 +441,7 @@ class Occurrence:
                 str(data["activation_cause"]) if data.get("activation_cause") else None
             ),
             trigger_context=(
-                dict(data["trigger_context"])
+                deepcopy(data["trigger_context"])
                 if isinstance(data.get("trigger_context"), dict)
                 else None
             ),
@@ -491,10 +491,10 @@ class TriggerDurationWait:
             role=str(data["role"]),
             started_at=_parse_datetime(data["started_at"]),
             cause=str(data.get("cause", "future_transition")),
-            context=dict(data["context"])
+            context=deepcopy(data["context"])
             if isinstance(data.get("context"), dict)
             else {},
-            observed_value=data.get("observed_value"),
+            observed_value=deepcopy(data.get("observed_value")),
         )
 
 
@@ -869,7 +869,7 @@ def _config_tuple(value: Any) -> tuple[dict[str, Any], ...]:
         raise ValueError("Automation configuration must be a list")
     if not all(isinstance(item, dict) for item in value):
         raise ValueError("Automation configuration entries must be objects")
-    return tuple(dict(item) for item in value)
+    return tuple(deepcopy(item) for item in value)
 
 
 def _format_datetime(value: datetime) -> str:

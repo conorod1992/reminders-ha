@@ -398,7 +398,7 @@ class ReminderManager:
         )
         await self._async_add(reminder)
         self._notify_changed({user_id})
-        return reminder
+        return await self.async_get(reminder.id)
 
     async def async_create_triggered(
         self,
@@ -507,11 +507,12 @@ class ReminderManager:
             )
             from .native_manager import _validate_native_rule_resources
 
-            _validate_native_rule_resources(
+            rules = _validate_native_rule_resources(
                 delivery_triggers=reminder.delivery_triggers,
                 delivery_conditions=reminder.delivery_conditions,
                 completion_triggers=reminder.completion_triggers,
             )
+            reminder = reminder.updated(**rules)
             await async_validate_native_triggers(
                 self._hass, list(reminder.delivery_triggers)
             )

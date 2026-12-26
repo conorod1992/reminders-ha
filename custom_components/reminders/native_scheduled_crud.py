@@ -50,14 +50,14 @@ async def async_update_native_scheduled(
     both halves first, builds one candidate Reminder, and persists it exactly
     once before any runtime subscriptions are changed.
     """
-    _validate_native_rule_resources(
+    rules = _validate_native_rule_resources(
         delivery_triggers=delivery_triggers,
         delivery_conditions=delivery_conditions,
         completion_triggers=completion_triggers,
     )
-    await async_validate_native_triggers(manager._hass, delivery_triggers)
-    await async_validate_native_conditions(manager._hass, delivery_conditions)
-    await async_validate_native_triggers(manager._hass, completion_triggers)
+    await async_validate_native_triggers(manager._hass, rules["delivery_triggers"])
+    await async_validate_native_conditions(manager._hass, rules["delivery_conditions"])
+    await async_validate_native_triggers(manager._hass, rules["completion_triggers"])
 
     expiry_window_changed = "expires_after_seconds" in changes
     async with manager._lock:
@@ -131,8 +131,8 @@ async def async_update_native_scheduled(
         # evaluated cleanly after the single commit, including when all rules are
         # removed from an already-due reminder.
         gate_changed = (
-            tuple(delivery_triggers) != current.delivery_triggers
-            or tuple(delivery_conditions) != current.delivery_conditions
+            rules["delivery_triggers"] != current.delivery_triggers
+            or rules["delivery_conditions"] != current.delivery_conditions
             or current.deliver_when is not None
         )
         if "recurrence" in changes or "due" in changes:
@@ -149,9 +149,7 @@ async def async_update_native_scheduled(
             trigger=None,
             trigger_summary=None,
             activation_triggers=(),
-            delivery_triggers=tuple(dict(item) for item in delivery_triggers),
-            delivery_conditions=tuple(dict(item) for item in delivery_conditions),
-            completion_triggers=tuple(dict(item) for item in completion_triggers),
+            **rules,
             # Saving through the HA-native editor is an explicit conversion away
             # from the legacy single-rule fields. Keeping both would allow stale
             # classic rules to continue affecting delivery/completion.

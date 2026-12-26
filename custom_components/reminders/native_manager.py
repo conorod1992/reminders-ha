@@ -47,7 +47,8 @@ MAX_NATIVE_RULE_BYTES = 65_536
 
 def _validate_native_rule_resources(
     **groups: Sequence[dict[str, Any]],
-) -> None:
+) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Bound and detach the exact JSON rules before any asynchronous validation."""
     total = 0
     payload: dict[str, list[dict[str, Any]]] = {}
     for role, rules in groups.items():
@@ -63,7 +64,7 @@ def _validate_native_rule_resources(
         )
     try:
         serialized = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
     except (TypeError, ValueError, RecursionError) as err:
         raise ReminderValidationError("Native rules must be JSON-serializable") from err
@@ -71,6 +72,7 @@ def _validate_native_rule_resources(
         raise ReminderValidationError(
             f"Native rules must be at most {MAX_NATIVE_RULE_BYTES} serialized bytes"
         )
+    return {role: tuple(items) for role, items in json.loads(serialized).items()}
 
 
 class NativeReminderManager(ReminderManager):
@@ -177,28 +179,12 @@ class NativeReminderManager(ReminderManager):
             }.items()
             if rules is not None
         }
-        _validate_native_rule_resources(**supplied)
-        values: dict[str, tuple[dict[str, Any], ...]] = {}
-        if activation_triggers is not None:
-            await async_validate_native_triggers(self._hass, activation_triggers)
-            values["activation_triggers"] = tuple(
-                dict(item) for item in activation_triggers
-            )
-        if delivery_triggers is not None:
-            await async_validate_native_triggers(self._hass, delivery_triggers)
-            values["delivery_triggers"] = tuple(
-                dict(item) for item in delivery_triggers
-            )
-        if delivery_conditions is not None:
-            await async_validate_native_conditions(self._hass, delivery_conditions)
-            values["delivery_conditions"] = tuple(
-                dict(item) for item in delivery_conditions
-            )
-        if completion_triggers is not None:
-            await async_validate_native_triggers(self._hass, completion_triggers)
-            values["completion_triggers"] = tuple(
-                dict(item) for item in completion_triggers
-            )
+        values = _validate_native_rule_resources(**supplied)
+        for role, configs in values.items():
+            if role == "delivery_conditions":
+                await async_validate_native_conditions(self._hass, configs)
+            else:
+                await async_validate_native_triggers(self._hass, configs)
 
         async with self._lock:
             current = self._require(reminder_id, expected_user_id=expected_user_id)
