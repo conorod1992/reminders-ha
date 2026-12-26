@@ -42,18 +42,23 @@ class DurableStore[T: Mapping[str, Any] | Sequence[Any]](Store[T]):
             await self._async_handle_write_data()
 
     async def _async_handle_write_data(self, *_args: Any) -> None:
+        # Consume this request before yielding. HA also consults _data on
+        # load and shutdown, so a failed or cancelled save must not stay
+        # pending or be picked up by a different writer.
+        self._async_cleanup_delay_listener()
+        self._async_cleanup_final_write_listener()
+        data, self._data = self._data, None
+        if data is not None and "data_func" in data:
+            # Capture the cooldown snapshot now. Only serialization and disk
+            # I/O belong on the worker, which may run after a later edit.
+            data["data"] = data.pop("data_func")()
         async with self._write_lock:
-            self._manager.async_invalidate(self.key)
-            self._async_cleanup_delay_listener()
-            self._async_cleanup_final_write_listener()
-            data = self._data
             if data is None:
                 return
+            self._manager.async_invalidate(self.key)
             if self._read_only:
                 raise HomeAssistantError("Reminders storage is read-only")
             await self._async_write_data(data)
-            if self._data is data:
-                self._data = None
 
 
 class ReminderStore(DurableStore[StoredData]):
@@ -94,6 +99,10 @@ class ReminderStore(DurableStore[StoredData]):
         """Return the most recent state for a delayed write."""
         assert self._last_requested_data is not None
         return self._last_requested_data
+
+    async def async_flush(self) -> None:
+        """Drain scheduled and already-running writes before an entry reload."""
+        await self._async_handle_write_data()
 
     async def _async_migrate_func(
         self, old_major_version: int, old_minor_version: int, old_data: Any

@@ -933,9 +933,12 @@ async def test_interrupted_historical_redelivery_recovers_exact_row(
     assert raw["current_occurrence_id"] == anchor
     assert raw["occurrence_history"][0]["status"] == "delivering"
     assert raw["occurrence_history"][0]["claimed_at"]
+    # A crash leaves the last durable snapshot. A graceful unload can now
+    # successfully flush an outcome still known to the running manager.
+    interrupted = FakeStore(manager._store.data)
     await manager.async_unload()
     provider = FakeDispatcher()
-    recovered = InteropReminderManager(manager._hass, manager._store, provider)
+    recovered = InteropReminderManager(manager._hass, interrupted, provider)
     try:
         await recovered.async_load()
         current = await recovered.async_get(item.id)

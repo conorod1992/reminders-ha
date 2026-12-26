@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pytest
 
+from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.models import (
     EscalationPolicy,
     OccurrenceStatus,
@@ -192,3 +193,34 @@ async def test_an_earlier_wakeup_does_not_consume_the_write_retry(env, monkeypat
     assert (await manager.async_get(task.id)).status is ReminderStatus.DELIVERED
     assert manager.scheduled_for is None
     assert [r.id for r, _ in env.dispatcher.calls] == [task.id, sooner.id]
+
+
+async def test_graceful_reload_saves_outstanding_results_before_teardown(
+    env, monkeypatch
+):
+    manager = env.manager
+    task = await manager.async_create(user_id="u1", title="Parcel", due=START + MIN)
+    fail_results(monkeypatch, manager, task.id)
+    with pytest.raises(OSError, match="Transient"):
+        await env.tick(MIN)
+    assert manager._store.data["reminders"][task.id]["status"] == "delivering"
+    await manager.async_unload()
+    assert manager._store.data["reminders"][task.id]["status"] == "delivered"
+    assert manager.scheduled_for is None
+    assert len(env.dispatcher.calls) == 1
+
+
+async def test_unavailable_store_still_allows_unload_and_rejects_late_edits(
+    env, monkeypatch
+):
+    manager = env.manager
+    task = await manager.async_create(user_id="u1", title="Parcel", due=START + MIN)
+    fail_results(monkeypatch, manager, task.id, failures=2)
+    with pytest.raises(OSError, match="Transient"):
+        await env.tick(MIN)
+    await manager.async_unload()
+    assert manager._store.data["reminders"][task.id]["status"] == "delivering"
+    assert manager.scheduled_for is None
+    with pytest.raises(ReminderValidationError, match="unloaded"):
+        await manager.async_create(user_id="u1", title="Stale", due=START + DAY)
+    assert list(manager._store.data["reminders"]) == [task.id]

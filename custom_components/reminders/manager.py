@@ -179,6 +179,13 @@ class ReminderManager:
     async def async_unload(self) -> None:
         """Cancel callbacks and stop this manager."""
         async with self._lock:
+            if self._unloaded:
+                return
+            if self._pending_results:
+                try:
+                    await self._async_save_pending_results()
+                except Exception:
+                    _LOGGER.exception("Unable to save delivery results on unload")
             self._unloaded = True
             self._pending_results.clear()
             self._cancel_timer()
@@ -190,7 +197,29 @@ class ReminderManager:
             if self._unsub_mobile_actions is not None:
                 self._unsub_mobile_actions()
                 self._unsub_mobile_actions = None
+            if isinstance(self._store, ReminderStore):
+                try:
+                    await self._store.async_flush()
+                except Exception:
+                    _LOGGER.exception("Unable to flush cooldown counts on unload")
         await self._trigger_registry.async_unload()
+
+    async def _async_save_pending_results(self) -> None:
+        """Give known outcomes a final write together before losing their timer."""
+        candidate = dict(self._reminders)
+        changed = False
+        for outcome in self._pending_results:
+            current = candidate.get(outcome.reminder_id)
+            if current is None:
+                continue
+            item = _find_occurrence(current, outcome.claim.id)
+            if item is not None:
+                updated = _record_outcome(current, item, outcome)
+                if updated is not None:
+                    candidate[current.id] = updated
+                    changed = True
+        if changed:
+            await self._async_persist_state(candidate, self._users)
 
     def async_subscribe(
         self, listener: Callable[[frozenset[str]], None]
@@ -3474,6 +3503,8 @@ class ReminderManager:
         users: dict[str, UserPreferences],
     ) -> None:
         """Persist proposed state, then commit it to runtime memory."""
+        if self._unloaded:
+            raise ReminderValidationError("Reminders has been unloaded")
         now = dt_util.utcnow()
         maintenance_due = (
             self._next_history_cleanup is None or now >= self._next_history_cleanup

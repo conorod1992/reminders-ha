@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.core import CoreState
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util.file import WriteError
 
 from custom_components.reminders.const import SAVE_DELAY
+from custom_components.reminders.manager import ReminderManager
 from custom_components.reminders.storage import (
     DurableStore,
     ReminderStore,
     StoredData,
     _is_cooldown_counter_only_update,
 )
+from tests.conftest import FakeDispatcher
 
 
 def _data(
@@ -126,3 +135,133 @@ async def test_meaningful_save_supersedes_pending_cooldown_snapshot(
 
     assert immediate == [meaningful]
     assert delayed[0]() is meaningful
+
+
+@pytest.fixture
+async def disk_store(tmp_path: Path) -> ReminderStore:
+    """Use HA's real storage and a disposable on-disk configuration."""
+    hass = SimpleNamespace(
+        data={},
+        state=CoreState.running,
+        loop=asyncio.get_running_loop(),
+        config=SimpleNamespace(
+            config_dir=str(tmp_path), path=lambda *args: str(tmp_path.joinpath(*args))
+        ),
+        async_add_executor_job=asyncio.to_thread,
+        bus=SimpleNamespace(async_listen_once=lambda *args: lambda: None),
+    )
+    return ReminderStore(hass)
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+async def test_failed_edit_never_reappears_on_reload_or_flush(
+    disk_store: ReminderStore, monkeypatch: pytest.MonkeyPatch, stopping: bool
+) -> None:
+    await disk_store.async_save(_data(1))
+    if stopping:
+        disk_store.hass.state = CoreState.stopping
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            disk_store, "_async_write_data", AsyncMock(side_effect=WriteError("full"))
+        )
+        with pytest.raises(WriteError):
+            await disk_store.async_save(_data(2, status="expired"))
+    assert await disk_store.async_load() == _data(1)
+    await disk_store._async_handle_write_data()
+    assert await ReminderStore(disk_store.hass).async_load() == _data(1)
+
+
+async def test_read_only_edit_cannot_replace_the_committed_copy(
+    disk_store: ReminderStore,
+) -> None:
+    await disk_store.async_save(_data(1))
+    disk_store.make_read_only()
+    with pytest.raises(HomeAssistantError, match="read-only"):
+        await disk_store.async_save(_data(2, status="expired"))
+    assert await disk_store.async_load() == _data(1)
+
+
+async def test_cancelled_queued_save_never_reaches_disk(
+    disk_store: ReminderStore,
+) -> None:
+    await disk_store.async_save(_data(1))
+    async with disk_store._write_lock:
+        task = asyncio.create_task(disk_store.async_save(_data(2, status="expired")))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await disk_store._async_handle_write_data()
+    assert await ReminderStore(disk_store.hass).async_load() == _data(1)
+
+
+async def test_queued_edit_cannot_leak_into_a_running_cooldown_flush(
+    disk_store: ReminderStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await disk_store.async_save(_data(1))
+    await disk_store.async_save(_data(2))
+    write = disk_store._async_write_data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_write(data: dict[str, Any]) -> None:
+        if started.is_set():
+            raise WriteError("edit rejected")
+        started.set()
+        await release.wait()
+        await write(data)
+
+    monkeypatch.setattr(disk_store, "_async_write_data", blocked_write)
+    async with asyncio.timeout(5):
+        flush = asyncio.create_task(disk_store._async_handle_write_data())
+        await started.wait()
+        edit = asyncio.create_task(disk_store.async_save(_data(2, status="expired")))
+        await asyncio.sleep(0)
+        release.set()
+        await flush
+        with pytest.raises(WriteError):
+            await edit
+    assert await ReminderStore(disk_store.hass).async_load() == _data(2)
+    assert await disk_store.async_load() == _data(2)
+
+
+async def test_old_cooldown_cannot_undo_changes_after_entry_reload(
+    disk_store: ReminderStore,
+) -> None:
+    manager = ReminderManager(disk_store.hass, disk_store, FakeDispatcher())
+    await disk_store.async_save(_data(1))
+    await disk_store.async_save(_data(2))
+    await manager.async_unload()
+    reloaded = ReminderStore(disk_store.hass)
+    assert await reloaded.async_load() == _data(2)
+    latest = _data(2, status="expired")
+    await reloaded.async_save(latest)
+    await disk_store._async_handle_write_data()
+    assert await ReminderStore(disk_store.hass).async_load() == latest
+
+
+async def test_unload_drains_a_cooldown_flush_already_in_progress(
+    disk_store: ReminderStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = ReminderManager(disk_store.hass, disk_store, FakeDispatcher())
+    await disk_store.async_save(_data(1))
+    await disk_store.async_save(_data(2))
+    write = disk_store._async_write_data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_write(data: dict[str, Any]) -> None:
+        started.set()
+        await release.wait()
+        await write(data)
+
+    monkeypatch.setattr(disk_store, "_async_write_data", blocked_write)
+    async with asyncio.timeout(5):
+        flush = asyncio.create_task(disk_store._async_handle_write_data())
+        await started.wait()
+        unload = asyncio.create_task(manager.async_unload())
+        await asyncio.sleep(0)
+        pending = not unload.done()
+        release.set()
+        await asyncio.gather(flush, unload)
+    assert pending
+    assert await ReminderStore(disk_store.hass).async_load() == _data(2)
