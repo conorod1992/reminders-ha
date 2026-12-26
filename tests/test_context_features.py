@@ -120,7 +120,7 @@ async def test_escalation_edit_preserves_resolved_occurrence_history(
     assert preserved.escalation_attempt_count == 1
     assert preserved.escalation_history == (recorded,)
     assert rebased.escalation_attempt_count == 0
-    assert rebased.escalation_history == ()
+    assert rebased.escalation_history == (recorded,)
     assert rebased.next_escalation_at is not None
 
 
@@ -384,9 +384,13 @@ async def test_mobile_dismiss_snooze_and_forged_actions_are_occurrence_scoped(
         for item in delivered_payload.notification_actions
         if item["title"] == "Dismiss"
     )
-    assert reminder.id not in dismiss
-    assert "u1" not in dismiss
+    token = reminder.occurrence_history[-1].notification_action_token
+    assert token
+    assert dismiss == f"{MOBILE_ACTION_PREFIX}{token}:DISMISS"
     await manager._async_handle_mobile_action("REMINDERS_forged:DISMISS")
+    assert (
+        await manager.async_get(reminder.id)
+    ).status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
     await manager._async_handle_mobile_action(dismiss)
     await manager._async_handle_mobile_action(dismiss)
     acknowledged = await manager.async_get(reminder.id)
@@ -415,6 +419,62 @@ async def test_mobile_dismiss_snooze_and_forged_actions_are_occurrence_scoped(
     assert updated.occurrence_history[-1].snoozed
     assert updated.user_id == "u2"
     assert updated.managed_externally is True
+
+
+async def test_mobile_actions_use_only_the_generated_token_and_operation(
+    fake_store: FakeStore, no_runtime_listeners: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatcher = FakeDispatcher()
+    manager = await _manager(fake_store, dispatcher)
+    # A random token can contain the same characters as a short user ID.
+    token = "A" * 30 + "u1"
+    monkeypatch.setattr(
+        "custom_components.reminders.manager.secrets.token_urlsafe", lambda size: token
+    )
+    task = await manager.async_create(
+        user_id="u1",
+        title="Parcel",
+        due=datetime.now(UTC) - timedelta(seconds=1),
+        acknowledgement_policy=AcknowledgementPolicy.REQUIRED,
+        allow_manual_completion=True,
+    )
+    assert task.occurrence_history[-1].notification_action_token == token
+    assert [
+        action["action"] for action in dispatcher.calls[-1][0].notification_actions
+    ] == [
+        f"{MOBILE_ACTION_PREFIX}{token}:{operation}"
+        for operation in ("DONE", "DISMISS", "SNOOZE_10", "SNOOZE_60")
+    ]
+
+
+@pytest.mark.parametrize("invalid", ["event", "stored"])
+async def test_invalid_mobile_tokens_do_not_interfere_with_other_actions(
+    fake_store: FakeStore, no_runtime_listeners: None, invalid: str
+) -> None:
+    manager = await _manager(fake_store, FakeDispatcher())
+    options = dict(
+        user_id="u1",
+        due=datetime.now(UTC) - timedelta(seconds=1),
+        acknowledgement_policy=AcknowledgementPolicy.REQUIRED,
+    )
+    first = await manager.async_create(title="First", **options)
+    second = await manager.async_create(title="Second", **options)
+    if invalid == "event":
+        await manager._async_handle_mobile_action(f"{MOBILE_ACTION_PREFIX}café:DISMISS")
+    else:
+        assert fake_store.data is not None
+        await manager.async_unload()
+        rows = fake_store.data["reminders"][first.id]["occurrence_history"]
+        rows[0]["notification_action_token"] = "café"
+        manager = await _manager(fake_store, FakeDispatcher())
+        recovered = await manager.async_get(first.id)
+        assert recovered.occurrence_history[0].notification_action_token is None
+    token = second.occurrence_history[-1].notification_action_token
+    await manager._async_handle_mobile_action(f"{MOBILE_ACTION_PREFIX}{token}:DISMISS")
+    assert (await manager.async_get(second.id)).status is ReminderStatus.ACKNOWLEDGED
+    assert (
+        await manager.async_get(first.id)
+    ).status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
 
 
 async def test_event_context_before_due_is_ignored_and_waiting_survives_restart(

@@ -7,18 +7,16 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.zone import in_zone
 from homeassistant.core import Event, HomeAssistant, State
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from ..models import (
-    ActivationType,
-    OccurrenceStatus,
     Reminder,
     ReminderStatus,
-    TriggerRepeatPolicy,
 )
 from .models import (
     TriggerDefinition,
@@ -38,6 +36,7 @@ class _Entry:
     definition: TriggerDefinition
     reminder_ids: set[str] = field(default_factory=set)
     unsubscribe: Callable[[], None] | None = None
+    cancel_retry: Callable[[], None] | None = None
 
 
 class TriggerRegistry:
@@ -56,6 +55,24 @@ class TriggerRegistry:
         """Return registered HA listeners (named triggers need no listener)."""
         return sum(entry.unsubscribe is not None for entry in self._entries.values())
 
+    def missing_count(self, reminder: Reminder) -> int:
+        """Check each active role, including named triggers with no HA listener."""
+        missing = 0
+        for reference, definition in _subscriptions(reminder):
+            if definition.type is TriggerType.NAMED:
+                missing += reference not in self._named.get(
+                    definition.trigger_id or "", ()
+                )
+                continue
+            entry = self._entries.get(canonical_trigger_key(definition))
+            if (
+                entry is None
+                or entry.unsubscribe is None
+                or reference not in entry.reminder_ids
+            ):
+                missing += 1
+        return missing
+
     def named_ids(self, trigger_id: str) -> frozenset[str]:
         """Return reminder IDs indexed for a canonical named trigger ID."""
         return frozenset(
@@ -68,6 +85,8 @@ class TriggerRegistry:
 
     async def async_sync(self, reminders: Iterable[Reminder]) -> None:
         """Atomically reconcile runtime listeners with persisted reminders."""
+        if self._unloaded:
+            return
         desired: dict[str, tuple[TriggerDefinition, set[str]]] = {}
         for reminder in reminders:
             for reference, definition in _subscriptions(reminder):
@@ -81,7 +100,7 @@ class TriggerRegistry:
             if entry is None:
                 entry = _Entry(definition=definition, reminder_ids=set(ids))
                 self._entries[key] = entry
-                self._attach(key, entry)
+                self._try_attach(key, entry)
             else:
                 entry.reminder_ids = set(ids)
         self._named = {}
@@ -145,6 +164,25 @@ class TriggerRegistry:
             )
         return self.condition_is_currently_matching(trigger)
 
+    def _try_attach(self, key: str, entry: _Entry, delay: int = 5) -> None:
+        """Recover one failed listener without blocking other claims or listeners."""
+        try:
+            self._attach(key, entry)
+        except Exception:
+            _LOGGER.exception(
+                "Unable to attach %s reminder listener, retrying in %s seconds",
+                entry.definition.type.value,
+                delay,
+            )
+
+            async def retry(_now: datetime) -> None:
+                if self._unloaded or self._entries.get(key) is not entry:
+                    return
+                entry.cancel_retry = None
+                self._try_attach(key, entry, min(300, delay * 2))
+
+            entry.cancel_retry = async_call_later(self._hass, delay, retry)
+
     def _attach(self, key: str, entry: _Entry) -> None:
         trigger = entry.definition
         if trigger.type in {
@@ -156,7 +194,9 @@ class TriggerRegistry:
             def state_listener(event: Event[Any]) -> None:
                 self._hass.create_task(
                     self._async_run_tracked(
-                        self._async_state_changed(key, event),
+                        self._async_state_changed(
+                            key, event, entry, entry.reminder_ids
+                        ),
                     ),
                     f"reminders trigger {trigger.type.value}",
                 )
@@ -169,7 +209,7 @@ class TriggerRegistry:
             def event_listener(event: Event[Any]) -> None:
                 self._hass.create_task(
                     self._async_run_tracked(
-                        self._async_event_fired(key, event),
+                        self._async_event_fired(key, event, entry, entry.reminder_ids),
                     ),
                     "reminders event trigger",
                 )
@@ -178,14 +218,24 @@ class TriggerRegistry:
                 trigger.event_type or "", event_listener
             )
 
-    async def _async_state_changed(self, key: str, event: Event[Any]) -> None:
+    async def _async_state_changed(
+        self,
+        key: str,
+        event: Event[Any],
+        source: _Entry | None = None,
+        references: set[str] | None = None,
+    ) -> None:
         entry = self._entries.get(key)
-        if entry is None or self._unloaded:
+        if (
+            entry is None
+            or self._unloaded
+            or (source is not None and source is not entry)
+        ):
             return
         old_state = event.data.get("old_state")
         new_state = event.data.get("new_state")
         if not isinstance(old_state, State) or not isinstance(new_state, State):
-            await self._activate(entry, "duration_cancelled", {})
+            await self._activate(entry, "duration_cancelled", {}, references=references)
             return
         trigger = entry.definition
         matched = False
@@ -224,7 +274,7 @@ class TriggerRegistry:
                 else new_inside is False
             )
         if not remains_matching:
-            await self._activate(entry, "duration_cancelled", {})
+            await self._activate(entry, "duration_cancelled", {}, references=references)
         if not matched:
             return
         context = {
@@ -236,13 +286,25 @@ class TriggerRegistry:
             context["duration_observed_value"] = _duration_observed_value(
                 _observed(new_state, trigger.attribute)
             )
-            await self._activate(entry, "duration_started", context)
+            await self._activate(
+                entry, "duration_started", context, references=references
+            )
             return
-        await self._activate(entry, "future_transition", context)
+        await self._activate(entry, "future_transition", context, references=references)
 
-    async def _async_event_fired(self, key: str, event: Event[Any]) -> None:
+    async def _async_event_fired(
+        self,
+        key: str,
+        event: Event[Any],
+        source: _Entry | None = None,
+        references: set[str] | None = None,
+    ) -> None:
         entry = self._entries.get(key)
-        if entry is None or self._unloaded:
+        if (
+            entry is None
+            or self._unloaded
+            or (source is not None and source is not entry)
+        ):
             return
         expected = entry.definition.event_data or {}
         data = dict(event.data)
@@ -252,6 +314,7 @@ class TriggerRegistry:
             entry,
             "home_assistant_event",
             {"event_type": entry.definition.event_type, "matched_data": expected},
+            references=references,
         )
 
     async def _activate(
@@ -270,6 +333,10 @@ class TriggerRegistry:
                 return
             try:
                 async with limiter:
+                    # Check membership again when a slot opens. The listener
+                    # may have been retired or a target removed meanwhile.
+                    if self._unloaded or reminder_id not in entry.reminder_ids:
+                        return
                     await self._callback(reminder_id, cause, context)
             except Exception:
                 _LOGGER.exception("Error activating triggered reminder")
@@ -321,67 +388,24 @@ class TriggerRegistry:
         entry = self._entries.pop(key, None)
         if entry is None:
             return
+        entry.reminder_ids.clear()
+        if entry.cancel_retry is not None:
+            entry.cancel_retry()
         if entry.unsubscribe is not None:
             entry.unsubscribe()
-
-
-def _has_pending_trigger_delivery(reminder: Reminder) -> bool:
-    """Return whether a claimed/snoozed trigger occurrence still needs delivery."""
-    if reminder.due is None or reminder.current_occurrence_id is None:
-        return False
-    return any(
-        occurrence.id == reminder.current_occurrence_id
-        and occurrence.status is OccurrenceStatus.SCHEDULED
-        for occurrence in reminder.occurrence_history
-    )
-
-
-def _should_listen(reminder: Reminder) -> bool:
-    """Return whether the legacy activation trigger remains armed."""
-    return (
-        reminder.activation_type is ActivationType.TRIGGER
-        and reminder.trigger is not None
-        and not _has_pending_trigger_delivery(reminder)
-        and not (
-            reminder.repeat_policy is TriggerRepeatPolicy.ONCE
-            and reminder.last_triggered_at is not None
-        )
-        and reminder.status
-        not in {
-            ReminderStatus.EXPIRED,
-            ReminderStatus.COMPLETED,
-            ReminderStatus.CANCELLED,
-            ReminderStatus.DELIVERED,
-            ReminderStatus.ACKNOWLEDGED,
-            ReminderStatus.FAILED,
-            ReminderStatus.DELIVERING,
-        }
-    )
 
 
 def _subscriptions(reminder: Reminder) -> list[tuple[str, TriggerDefinition]]:
     """Build role-tagged subscriptions while preserving legacy activation IDs."""
     result: list[tuple[str, TriggerDefinition]] = []
-    if _should_listen(reminder) and reminder.trigger is not None:
+    if reminder.trigger is not None and reminder.activation_armed:
         result.append((reminder.id, reminder.trigger))
     if (
         reminder.deliver_when is not None
         and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
     ):
         result.append((f"{reminder.id}::deliver_when", reminder.deliver_when))
-    if reminder.complete_when is not None and (
-        reminder.status
-        in {
-            ReminderStatus.PENDING,
-            ReminderStatus.WAITING_FOR_CONTEXT,
-            ReminderStatus.DELIVERING,
-            ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
-        }
-        or any(
-            item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-            for item in reminder.occurrence_history
-        )
-    ):
+    if reminder.complete_when is not None and reminder.completion_armed:
         result.append((f"{reminder.id}::complete_when", reminder.complete_when))
     return result
 

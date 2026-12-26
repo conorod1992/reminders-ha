@@ -2,6 +2,13 @@ name: Home Assistant browser regression
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Manifest version to stage for an unpublished release candidate
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -11,6 +18,8 @@ jobs:
       matrix: ${{ steps.versions.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: versions
         run: echo "matrix=$(python scripts/ha_test_matrix.py)" >> "$GITHUB_OUTPUT"
 
@@ -24,25 +33,36 @@ jobs:
       matrix: ${{ fromJSON(needs.ha-versions.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Stage the release candidate on the caller's commit
+        if: inputs.release_version != ''
+        env:
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          python scripts/prepare_release.py "$VERSION"
+          python scripts/check_release_version.py
       - name: Start disposable Home Assistant
         run: |
           mkdir -p "$RUNNER_TEMP/reminders-ha/custom_components"
           cp -R custom_components/reminders "$RUNNER_TEMP/reminders-ha/custom_components/"
           printf 'default_config:\n' > "$RUNNER_TEMP/reminders-ha/configuration.yaml"
-          docker run -d --name reminders-review -p 8123:8123 -v "$RUNNER_TEMP/reminders-ha:/config" "ghcr.io/home-assistant/home-assistant:${{ matrix.homeassistant }}"
+          docker run -d --name reminders-review -p 127.0.0.1:8123:8123 -v "$RUNNER_TEMP/reminders-ha:/config" "ghcr.io/home-assistant/home-assistant:${{ matrix.homeassistant }}"
       - name: Bootstrap disposable account and integration
         env:
           HA_URL: http://localhost:8123
           HA_STORAGE_STATE: ${{ runner.temp }}/reminders-auth.json
           HA_NONADMIN_STORAGE_STATE: ${{ runner.temp }}/reminders-ordinary-auth.json
-        run: node frontend/e2e/bootstrap.mjs
+        run: |
+          umask 077
+          node frontend/e2e/bootstrap.mjs
       - name: Install browser tooling
         working-directory: frontend
         run: |
-          npm install --no-save @playwright/test
+          npm ci
           npx playwright install --with-deps chromium
       - name: Exercise real Home Assistant panel
         working-directory: frontend
@@ -51,6 +71,7 @@ jobs:
           HA_STORAGE_STATE: ${{ runner.temp }}/reminders-auth.json
           HA_NONADMIN_STORAGE_STATE: ${{ runner.temp }}/reminders-ordinary-auth.json
           HA_E2E_MUTATE: "1"
+          HA_E2E_DISPOSABLE: "1"
         run: npm run test:e2e
       - name: Home Assistant logs on failure
         if: failure()

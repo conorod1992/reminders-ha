@@ -118,7 +118,7 @@ Use phone or voice delivery when you want the delivered notification itself to c
 
 Entity choices use friendly Home Assistant names, so you do not need to type entity IDs into the panel.
 
-You can dismiss the setup dialog and continue using Reminders normally.
+Choose **Use defaults** to keep the original settings and discard unsaved setup changes. **Save preferences** applies the form. A failed save keeps the dialog open for retry.
 
 Administrators always see the first-run setup for their own account. Managing another user's preferences is done separately from **Preferences**.
 
@@ -281,7 +281,9 @@ Default retention is:
 
 Both can be changed in Preferences.
 
-Currently active occurrences and occurrences still waiting for dismissal are protected from pruning.
+Pending deliveries, context waits, snoozes, in-flight attempts and occurrences still awaiting dismissal, manual completion or an external action are protected. They can exceed the count limit until resolved. A late completion or dismissal ages from the time of that action.
+
+History hides expired entries on read. Reminders prunes saved history at startup, on affected writes and on the first write after a day has passed since the last full check. Reducing either limit can immediately remove older entries. A reminder keeps its identity and original schedule when its last resolved row expires.
 
 Deleting a reminder also deletes its stored history.
 
@@ -344,6 +346,8 @@ The reminder is still considered due at its scheduled time. Its history records 
 
 Urgent reminders can optionally bypass quiet hours.
 
+Preferences shows the quiet and fallback channels. Use `reminders.set_user_preferences` to change `quiet_hours_channels` or `quiet_hours_fallback_channels`. Omitting either list keeps the user's existing setting. An explicit empty fallback list disables fallback delivery.
+
 ## Repeating reminders
 
 Repeating reminders stay tied to the date and time you originally choose.
@@ -398,6 +402,8 @@ If Home Assistant is offline and multiple repeating occurrences pass, Reminders 
 
 At most one representative overdue occurrence is delivered, then the recurrence advances directly to the next future scheduled occurrence.
 
+Skipping a reminder after a long snooze or wait also advances to the next future date on the original schedule. If the series has ended, it stays finished.
+
 ## Smarter reminders
 
 Advanced options allow Home Assistant state or events to affect when a reminder is delivered or when it should be considered completed.
@@ -416,6 +422,8 @@ The due time becomes the earliest point at which the reminder can be delivered.
 
 If the condition is not yet suitable, the reminder waits rather than becoming overdue.
 
+With **Stop waiting after**, the delivery window closes at the specified deadline, even if Home Assistant was offline or the condition is removed at that time. Snoozing a waiting occurrence starts a fresh window at the snoozed time. Its original recurring schedule stays in place.
+
 ### Complete when
 
 Automatically resolve a reminder if Home Assistant detects that you already did the task.
@@ -427,6 +435,8 @@ Example:
 Before delivery, automatic completion cancels that occurrence.
 
 After delivery, it can resolve an occurrence that was still waiting for acknowledgement.
+
+**Complete when** stays active for a snoozed notification, including when a newer date has already been completed. Resolving the older notification leaves the newer date alone.
 
 ### Repeated reminders / escalation
 
@@ -641,10 +651,11 @@ data:
   acknowledgement_policy: required
 ```
 
-To fire a named trigger:
+Use `reminders.fire_trigger` with a response variable to collect the result.
 
 ```yaml
 action: reminders.fire_trigger
+response_variable: trigger_result
 data:
   trigger_id: printing_started
 ```
@@ -655,7 +666,7 @@ Named triggers allow another automation, integration, voice assistant, or decisi
 
 They are useful when the logic is more complex than Reminders' built-in state, numeric-state, zone, or event triggers.
 
-For example, a normal Home Assistant automation can bridge an unsupported condition into Reminders:
+An automation can bridge an unsupported condition into Reminders. A system-triggered automation has no signed-in user, so replace `YOUR_HOME_ASSISTANT_USER_ID` with the reminder owner's ID.
 
 ```yaml
 alias: Reminder Trigger - Printing Started
@@ -665,7 +676,9 @@ triggers:
     to: printing
 actions:
   - action: reminders.fire_trigger
+    response_variable: trigger_result
     data:
+      user_id: "YOUR_HOME_ASSISTANT_USER_ID"
       trigger_id: printing_started
 ```
 
@@ -721,6 +734,8 @@ You do **not** need actions or YAML to use Reminders.
 Everything needed for ordinary reminder creation and management is available from the Reminders panel.
 
 Actions are useful when automations, scripts, or other integrations need to create or manage reminders.
+
+For actions that select an owner, provide `user_id` when Home Assistant runs the action without a signed-in user. Scripts and automations must supply `response_variable` for `get`, `list`, `fire_trigger`, `test_delivery`, `upsert`, and `reconcile_source`.
 
 All public actions include Home Assistant action metadata so they are discoverable from the action editor.
 
@@ -872,12 +887,15 @@ This allows the same source object to have separate reminders for different Home
 
 The action accepts a reminder `kind` (`one_time`, `recurring`, or `triggered`) plus the complete desired create payload in `data`. It creates the reminder if the key does not exist or updates the existing externally managed reminder if it does.
 
+Repeating a one-time schedule preserves a temporary snooze or a completed result. Changing the requested date reschedules the reminder, even if the new date appeared in an earlier occurrence. Omitted acknowledgement and quiet-hours policies revert to their creation defaults.
+
 An existing reminder under the key is never silently taken over if it is not marked `managed_externally`. Changing an existing external reminder to a different semantic kind also requires deleting/reconciling it first rather than silently converting it.
 
 Example:
 
 ```yaml
 action: reminders.upsert
+response_variable: upsert_result
 data:
   source: annual_events
   source_id: passport_renewal
@@ -897,7 +915,9 @@ Reminders atomically removes stale **externally managed** reminders for that sco
 
 `reminders.set_native_rules` exposes the same validated Home Assistant-native activation, delivery, delivery-condition, and completion rule lists used by the advanced panel editor.
 
-The replacement is atomic: rule configuration is validated before the durable reminder state is changed.
+Rule configuration is validated before an atomic save. Delivery triggers apply to scheduled reminders. Removing the last delivery trigger releases an existing wait and checks any remaining conditions immediately. On triggered reminders, delivery conditions are checked on each activation. A false result leaves the reminder armed for another hit.
+
+After a restart, a delivery that already passed its gates is retried using the same occurrence and fresh permission checks. A missed-occurrence skip policy only applies to work that had not been claimed. If a provider accepted the original send before Home Assistant could record its result, the retry can produce a duplicate.
 
 ### External actions
 
@@ -963,6 +983,14 @@ Reminder creation, updates, deletion, snoozing, acknowledgement, recurrence adva
 
 Before sending a reminder, due work is persisted as `delivering`.
 
+If Home Assistant temporarily cannot check delivery permissions, Reminders waits and checks again before contacting the provider. You can delete the unsent reminder while that retry is queued. A disabled account cannot authorize entity triggers, private delivery targets or administrator-only rules.
+
+If the notification provider returns a result and saving it fails, Reminders keeps that result in memory and retries the write. It checks the current occurrence again before saving, so a later dismissal or deletion still takes effect.
+
+If a delivery task is cancelled, Reminders requeues notifications still waiting for a worker or a permission check. It saves results that already came back. A send interrupted inside the provider has an unknown outcome and stays claimed until the integration reloads or Home Assistant restarts.
+
+Reloading the integration gives pending results one final save attempt and waits for delayed cooldown writes to finish. Cancelling an edit while it is queued discards it. Once a disk write has begun, Reminders waits for its result and keeps a successful change in memory and on disk.
+
 If Home Assistant restarts during delivery, that claim is recovered and retried for both timed and triggered reminders.
 
 This intentionally prefers not losing a reminder. In the rare case where an external notification service accepted a message immediately before Home Assistant crashed, a duplicate notification may be possible after restart.
@@ -971,15 +999,27 @@ A fully failed one-time reminder stops rather than entering an automatic retry l
 
 For recurring reminders, a failed occurrence is recorded and the series advances to its next scheduled occurrence.
 
-Repeated-reminder/escalation attempts are tracked separately and use their configured repeat delay.
+Repeated reminders track each attempt separately. Their next delay starts when the provider finishes, so a slow response cannot trigger an immediate second attempt. Wait for an active delivery to finish before transferring a reminder to another user.
+
+If a timer callback fails, Reminders schedules another check after five seconds. Consecutive failures increase that delay up to five minutes. A future reminder can still wake the scheduler sooner.
+
+If Home Assistant cannot attach a classic trigger listener, Reminders retries that listener separately. Other trigger rules and timed reminders can continue to run.
+
+Resume a paused series before snoozing its next scheduled occurrence. Snoozing a delivery preserves the repeat attempts it has already used. Snoozing an older notification leaves any newer scheduled date in place.
 
 ### Isolated delivery and rule health
 
-When several reminders become due at once, delivery attempts run with bounded concurrency rather than allowing one slow notification provider to delay every other reminder. Independent channels and phone destinations are likewise isolated, with timeouts, partial-failure reporting, and deterministic result ordering.
+Timed deliveries share four worker slots across overlapping scheduler runs. Repeats and snoozed retries from earlier occurrences can use up to two of those slots, leaving room for new reminders. The next timer is armed before those workers wait on a provider. Independent channels and phone destinations have timeouts, partial-failure reporting, and deterministic result ordering.
 
 If a non-administrator loses access to one phone or Assist target, remaining authorized targets are still attempted. Reminders records that the channel partially failed; it never reveals restricted entity IDs through another user's reminder list.
 
 When Home Assistant cannot attach a native activation, delivery, or completion listener, the affected reminder displays a warning in **Needs attention**. Native delivery-condition evaluation failures are also visible. For compatibility with the existing safety-biased rule policy, a native delivery-condition error currently **fails open** (the reminder may still deliver); users should review the affected rules.
+
+### Checking scheduler health
+
+Download the integration diagnostics to see how many deadlines are overdue, how many deliveries are awaiting a result, and the age of the oldest claim. A short-lived claim is normal while a provider responds. If the count persists, check the provider and Home Assistant logs for timeouts or storage errors. An interrupted send can repeat on restart.
+
+`scheduler_retry_pending` and `scheduler_retry_in_seconds` show when the scheduler will retry a failed pass. A `missing_timer` warning means timed work exists without a scheduled callback. Check for storage errors, then reload the integration if the warning persists. For `missing_trigger_listener`, check **Needs attention** and review the affected rules and entity permissions. A named trigger with a working registration needs no separate Home Assistant event listener.
 
 ## Recurrence timing and daylight saving time
 
@@ -1096,6 +1136,8 @@ npm run lint
 npm test
 ```
 
-CI additionally runs Hassfest and HACS validation.
+Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
+
+CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
 
 See [LICENSE](LICENSE).

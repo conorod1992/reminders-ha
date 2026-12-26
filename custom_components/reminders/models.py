@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time
 from enum import StrEnum
@@ -277,10 +278,28 @@ class Occurrence:
     escalation_attempt_count: int = 0
     escalation_history: tuple[EscalationAttempt, ...] = ()
     redelivery_count: int = 0
+    retry_delivery: bool = False
+    claimed_at: datetime | None = None
 
     def updated(self, **changes: Any) -> Self:
         """Return an updated immutable occurrence."""
+        if self.retry_delivery and "status" in changes:
+            changes.setdefault("retry_delivery", False)
+        if (
+            self.claimed_at is not None
+            and changes.get("status", self.status) is not OccurrenceStatus.DELIVERING
+        ):
+            changes["claimed_at"] = None
         return replace(self, **changes)
+
+    def can_escalate(self, policy: EscalationPolicy | None) -> bool:
+        """Only unclaimed, unresolved attempts within budget can be scheduled."""
+        return (
+            self.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            and policy is not None
+            and self.escalation_attempt_count < policy.max_attempts
+            and not any(attempt.in_flight for attempt in self.escalation_history)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize occurrence history."""
@@ -324,7 +343,9 @@ class Occurrence:
                 _format_datetime(self.triggered_at) if self.triggered_at else None
             ),
             "activation_cause": self.activation_cause,
-            "trigger_context": self.trigger_context,
+            "trigger_context": deepcopy(self.trigger_context)
+            if self.trigger_context is not None
+            else None,
             "context_eligible_at": (
                 _format_datetime(self.context_eligible_at)
                 if self.context_eligible_at
@@ -342,11 +363,18 @@ class Occurrence:
             "escalation_attempt_count": self.escalation_attempt_count,
             "escalation_history": [item.to_dict() for item in self.escalation_history],
             "redelivery_count": self.redelivery_count,
+            **({"retry_delivery": True} if self.retry_delivery else {}),
+            **(
+                {"claimed_at": _format_datetime(self.claimed_at)}
+                if self.claimed_at
+                else {}
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Deserialize occurrence history."""
+        token = data.get("notification_action_token")
         return cls(
             id=str(data["id"]),
             scheduled_due=_parse_datetime(data["scheduled_due"]),
@@ -414,16 +442,16 @@ class Occurrence:
                 str(data["activation_cause"]) if data.get("activation_cause") else None
             ),
             trigger_context=(
-                dict(data["trigger_context"])
+                deepcopy(data["trigger_context"])
                 if isinstance(data.get("trigger_context"), dict)
                 else None
             ),
             context_eligible_at=_optional_datetime(data.get("context_eligible_at")),
             expires_at=_optional_datetime(data.get("expires_at")),
             notification_action_token=(
-                str(data["notification_action_token"])
-                if data.get("notification_action_token")
-                else None
+                # Ignore a malformed token without losing the occurrence or
+                # preventing mobile actions on other records.
+                token if isinstance(token, str) and token and token.isascii() else None
             ),
             next_escalation_at=_optional_datetime(data.get("next_escalation_at")),
             escalation_attempt_count=int(data.get("escalation_attempt_count", 0)),
@@ -432,6 +460,8 @@ class Occurrence:
                 for item in data.get("escalation_history", [])
             ),
             redelivery_count=int(data.get("redelivery_count", 0)),
+            retry_delivery=data.get("retry_delivery") is True,
+            claimed_at=_optional_datetime(data.get("claimed_at")),
         )
 
 
@@ -450,8 +480,10 @@ class TriggerDurationWait:
             "role": self.role,
             "started_at": _format_datetime(self.started_at),
             "cause": self.cause,
-            "context": self.context,
-            "observed_value": self.observed_value,
+            "context": deepcopy(self.context) if self.context is not None else None,
+            "observed_value": deepcopy(self.observed_value)
+            if self.observed_value is not None
+            else None,
         }
 
     @classmethod
@@ -460,10 +492,10 @@ class TriggerDurationWait:
             role=str(data["role"]),
             started_at=_parse_datetime(data["started_at"]),
             cause=str(data.get("cause", "future_transition")),
-            context=dict(data["context"])
+            context=deepcopy(data["context"])
             if isinstance(data.get("context"), dict)
             else {},
-            observed_value=data.get("observed_value"),
+            observed_value=deepcopy(data.get("observed_value")),
         )
 
 
@@ -537,6 +569,62 @@ class Reminder:
         """Return an updated immutable reminder."""
         return replace(self, **changes)
 
+    @property
+    def pending_trigger_delivery(self) -> bool:
+        """A committed snooze or restart retry owns the next delivery."""
+        return (
+            self.activation_type is ActivationType.TRIGGER
+            and self.current_occurrence_id is not None
+            and self.due is not None
+            and any(
+                item.id == self.current_occurrence_id
+                and item.status is OccurrenceStatus.SCHEDULED
+                for item in self.occurrence_history
+            )
+        )
+
+    @property
+    def completion_armed(self) -> bool:
+        """A snoozed notification is still actionable after its parent moves on."""
+        return self.status in {
+            ReminderStatus.PENDING,
+            ReminderStatus.WAITING_FOR_CONTEXT,
+            ReminderStatus.DELIVERING,
+            ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+        } or any(
+            item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            or (
+                not self.paused
+                and item.snoozed
+                and item.status
+                in {OccurrenceStatus.SCHEDULED, OccurrenceStatus.DELIVERING}
+            )
+            for item in self.occurrence_history
+        )
+
+    @property
+    def activation_armed(self) -> bool:
+        """Use the same eligibility for listeners and already queued events."""
+        return (
+            self.activation_type is ActivationType.TRIGGER
+            and not self.pending_trigger_delivery
+            and not (
+                self.repeat_policy is TriggerRepeatPolicy.ONCE
+                and self.last_triggered_at is not None
+            )
+            and self.status
+            not in {
+                ReminderStatus.EXPIRED,
+                ReminderStatus.COMPLETED,
+                ReminderStatus.CANCELLED,
+                ReminderStatus.DELIVERED,
+                ReminderStatus.ACKNOWLEDGED,
+                ReminderStatus.FAILED,
+                ReminderStatus.DELIVERING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+            }
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize reminder."""
         return {
@@ -579,7 +667,9 @@ class Reminder:
             "trigger": self.trigger.to_dict() if self.trigger else None,
             "trigger_summary": self.trigger_summary,
             "trigger_description": self.trigger_description,
-            "activation_triggers": [dict(item) for item in self.activation_triggers],
+            "activation_triggers": [
+                deepcopy(item) for item in self.activation_triggers
+            ],
             "repeat_policy": self.repeat_policy.value,
             "fire_if_already_matching": self.fire_if_already_matching,
             "while_awaiting_acknowledgement": (
@@ -607,13 +697,17 @@ class Reminder:
             "cooldown_skip_count": self.cooldown_skip_count,
             "deliver_when": self.deliver_when.to_dict() if self.deliver_when else None,
             "deliver_when_summary": self.deliver_when_summary,
-            "delivery_triggers": [dict(item) for item in self.delivery_triggers],
-            "delivery_conditions": [dict(item) for item in self.delivery_conditions],
+            "delivery_triggers": [deepcopy(item) for item in self.delivery_triggers],
+            "delivery_conditions": [
+                deepcopy(item) for item in self.delivery_conditions
+            ],
             "complete_when": (
                 self.complete_when.to_dict() if self.complete_when else None
             ),
             "complete_when_summary": self.complete_when_summary,
-            "completion_triggers": [dict(item) for item in self.completion_triggers],
+            "completion_triggers": [
+                deepcopy(item) for item in self.completion_triggers
+            ],
             "escalation": self.escalation.to_dict() if self.escalation else None,
             "source": self.source,
             "source_id": self.source_id,
@@ -795,7 +889,7 @@ def _config_tuple(value: Any) -> tuple[dict[str, Any], ...]:
         raise ValueError("Automation configuration must be a list")
     if not all(isinstance(item, dict) for item in value):
         raise ValueError("Automation configuration entries must be objects")
-    return tuple(dict(item) for item in value)
+    return tuple(deepcopy(item) for item in value)
 
 
 def _format_datetime(value: datetime) -> str:

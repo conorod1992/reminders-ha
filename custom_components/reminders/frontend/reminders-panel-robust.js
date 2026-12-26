@@ -9,7 +9,6 @@ if (proto && !proto.__robustStartupInstalled) {
 
   const originalShowError = proto._showError;
   const originalClearError = proto._clearError;
-  const originalDisconnected = proto.disconnectedCallback;
 
   proto._showError = function (error) {
     if (this._startupPhase) this._startupLoadError = error;
@@ -39,14 +38,8 @@ if (proto && !proto.__robustStartupInstalled) {
       if (!current()) return;
       this._preferences = preferences.preferences;
 
-      this._startupPhase = true;
-      const loaded = await this._load();
-      if (!current()) return;
-      this._startupPhase = false;
-      if (loaded === false || this._startupLoadError) {
-        throw this._startupLoadError || new Error("Reminders could not be loaded.");
-      }
-
+      // Subscribe before taking the snapshot. Changes made while the server
+      // installs the subscription are then included in the initial response.
       const unsubscribe = await this._hass.connection.subscribeMessage(
         () => { if (current()) this._load(); },
         { type: "reminders/subscribe" },
@@ -56,9 +49,23 @@ if (proto && !proto.__robustStartupInstalled) {
         return;
       }
       this._unsubscribe = unsubscribe;
+      this._startupPhase = true;
+      const loaded = await this._load();
+      if (!current()) return;
+      this._startupPhase = false;
+      if (loaded === false || this._startupLoadError) {
+        throw this._startupLoadError || new Error("Reminders could not be loaded.");
+      }
       this._startupRetryAttempt = 0;
       _removeRetryUi(this);
-      if (!this._preferences.configured) this._openPreferences(true);
+      if (!this._preferences.configured) {
+        const dialog = this.shadowRoot?.querySelector("#dialog");
+        const setup = () => {
+          if (current() && !dialog?.open && !this._preferences.configured) this._openPreferences(true);
+        };
+        if (dialog?.open) dialog.addEventListener("close", setup, { once: true });
+        else setup();
+      }
     } catch (error) {
       if (!current()) return;
       this._startupPhase = false;
@@ -77,7 +84,7 @@ if (proto && !proto.__robustStartupInstalled) {
     }
   };
 
-  proto.disconnectedCallback = function () {
+  proto._disconnectStartup = function () {
     this._startupGeneration = (this._startupGeneration || 0) + 1;
     // Retire any page request which started before the disconnect.
     // Otherwise a late response could redraw an obsolete panel after teardown.
@@ -86,7 +93,6 @@ if (proto && !proto.__robustStartupInstalled) {
     _removeRetryUi(this);
     this._startupInFlight = false;
     this._startupPhase = false;
-    originalDisconnected.call(this);
   };
 }
 

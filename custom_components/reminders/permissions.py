@@ -23,7 +23,12 @@ async def _async_user(hass: HomeAssistant, user_id: str) -> tuple[Any | None, bo
         # Lightweight unit-test harnesses do not construct HA's auth manager.
         # A real Home Assistant runtime always does.
         return None, False
-    return await getter(user_id), True
+    user = await getter(user_id)
+    if user is not None and not getattr(user, "is_active", True):
+        # HA keeps disabled accounts and their group memberships in storage.
+        # Those memberships must no longer authorize rules or private targets.
+        return None, True
+    return user, True
 
 
 def _can(user: Any, entity_id: str, policy: str) -> bool:

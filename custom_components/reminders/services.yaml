@@ -737,12 +737,12 @@ set_native_rules:
         object:
     delivery_triggers:
       name: Delivery triggers
-      description: List of Home Assistant trigger dictionaries that release a due reminder waiting for context.
+      description: Home Assistant triggers that release a scheduled reminder waiting for context. For time-based reminders only.
       selector:
         object:
     delivery_conditions:
       name: Delivery conditions
-      description: List of Home Assistant condition dictionaries checked when delivery becomes eligible.
+      description: Home Assistant conditions checked when a scheduled reminder becomes eligible or an activation trigger fires. A false result leaves a triggered reminder armed.
       selector:
         object:
     completion_triggers:

@@ -51,6 +51,8 @@ test("notification deep-link rejects non-existent reminder without leaking a car
   await page.goto("/reminders?reminder_id=pr4-nonexistent-identifier");
   const panel = page.locator("reminders-management-panel");
   await expect(panel).toBeVisible();
+  await expect(panel.locator("#list .loading")).toHaveCount(0);
+  await expect(panel.locator("#error")).toBeEmpty();
   await expect(panel.getByText("Opened from notification")).toHaveCount(0);
 });
 
@@ -69,9 +71,16 @@ test("create, find and delete a disposable reminder through the real UI", async 
   await expect(dialog).not.toBeVisible();
   await panel.getByRole("tab", { name: "All reminders" }).click();
   await panel.locator('input[type="search"]').fill(title);
+  // The card is already visible before the debounced search runs. Exercise
+  // the filtered result, whose render replaces the earlier action menu.
+  await expect.poll(() => panel.evaluate(
+    (element) => element._loading ? null : element._query,
+  )).toBe(title);
   const card = panel.locator(".card", { hasText: title });
   await expect(card).toBeVisible();
   await card.locator("summary[aria-label='More actions']").click();
+  await expect(card.getByRole("button", { name: "Delete" })).toBeVisible();
+  await panel.evaluate((element) => element._load());
   await card.getByRole("button", { name: "Delete" }).click();
   const confirm = panel.locator("dialog");
   await confirm.getByRole("button", { name: "Delete" }).click();
@@ -109,7 +118,10 @@ test("non-admin cannot view a different user's reminder via deep link", async ({
       encodeURIComponent(process.env.HA_OTHER_USER_REMINDER_ID));
     const panel = page.locator("reminders-management-panel");
     await expect(panel).toBeVisible();
+    await expect(panel.locator("#list .loading")).toHaveCount(0);
+    await expect(panel.locator("#error")).toBeEmpty();
     await expect(panel.getByText("Opened from notification")).toHaveCount(0);
+    await expect(panel.getByText("Private administrator sentinel")).toHaveCount(0);
   } finally {
     await context.close();
   }
@@ -147,4 +159,387 @@ test("renaming a classic reminder preserves its delivery condition", async ({pag
   } finally {
     await panel.evaluate(async (element,id) => element._hass.callWS({type:"reminders/delete",reminder_id:id}),reminder.id);
   }
+});
+
+const callReminder = (panel, op, args = {}) => panel.evaluate(
+  (element, msg) => element._hass.callWS(msg), { type: "reminders/" + op, ...args },
+);
+
+async function rename(panel, original) {
+  await panel.evaluate((element, record) => element._openReminderForm(record), original);
+  const dialog = panel.locator("dialog");
+  await dialog.locator('[name="title"]').fill(original.title + " renamed");
+  await dialog.locator('button[type="submit"]').click();
+  await expect(dialog).not.toBeVisible();
+  const saved = (await callReminder(panel, "get", { reminder_id: original.id })).reminder;
+  expect(saved.title).toBe(original.title + " renamed");
+  expect(saved.current_occurrence_id).toBe(original.current_occurrence_id);
+  expect(saved.due).toBe(original.due);
+  expect(saved.status).toBe(original.status);
+  return saved;
+}
+
+test.describe("edits preserve unrelated reminder state", () => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1", "Requires disposable test mutations");
+
+  test("a native rename sends the three rule lists in one scheduled update", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create_native_scheduled", {
+      title: "Native rules", due: new Date(Date.now() + 86400000).toISOString(),
+      delivery_triggers: [{ trigger: "event", event_type: "reminders_test_wait" }],
+      delivery_conditions: [{ condition: "state", entity_id: "input_boolean.review_ready", state: "on" }],
+      completion_triggers: [{ trigger: "event", event_type: "reminders_test_done" }],
+    });
+    try {
+      await panel.evaluate((element) => {
+        const call = element._call.bind(element);
+        element.mutations = [];
+        element._call = (action, data) => {
+          if (["update", "set_native_rules", "update_native_scheduled"].includes(action)) element.mutations.push(action);
+          return call(action, data);
+        };
+      });
+      const saved = await rename(panel, reminder);
+      expect(await panel.evaluate((element) => element.mutations)).toEqual(["update_native_scheduled"]);
+      for (const key of ["delivery_triggers", "delivery_conditions", "completion_triggers"]) {
+        expect(saved[key]).toHaveLength(1);
+        expect(saved[key]).toEqual(reminder[key]);
+      }
+    } finally { await callReminder(panel, "delete", { reminder_id: reminder.id }); }
+  });
+
+  test("a delayed skip response cannot close a new draft", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create_recurring", {
+      title: "Skip while editing", frequency: "daily", interval: 1, timezone: "Europe/Dublin",
+      first_reminder: new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10) + "T09:30:00",
+      occurrence_count: 3,
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await panel.evaluate((element, record) => {
+        const call = element._call.bind(element);
+        const hold = Promise.withResolvers();
+        const done = Promise.withResolvers();
+        element._call = async (action, payload) => {
+          const result = await call(action, payload);
+          if (action === "skip_next") {
+            done.resolve();
+            await hold.promise;
+          }
+          return result;
+        };
+        element.waitForSkip = () => done.promise;
+        element.releaseSkip = () => hold.resolve();
+        element._confirmSkip(record);
+      }, reminder);
+      const dialog = panel.locator("dialog");
+      await dialog.locator(".confirm").click();
+      await expect(dialog.locator(".confirm")).toBeDisabled();
+      await panel.evaluate((element) => element.waitForSkip());
+      await dialog.locator(".cancel").click();
+      await panel.getByRole("button", { name: /add reminder/i }).click();
+      await dialog.locator('[name="title"]').fill("Keep this draft");
+      await panel.evaluate((element) => element.releaseSkip());
+      const saved = (await callReminder(panel, "get", target)).reminder;
+      expect(saved.occurrence_history.filter((row) => row.status === "skipped")).toHaveLength(1);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator('[name="title"]')).toHaveValue("Keep this draft");
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
+  test("a rename keeps a completed occurrence complete", async ({ page }) => {
+    const panel = await openReminders(page);
+    const due = new Date(Date.now() - 180000);
+    due.setUTCSeconds(54, 0);
+    const { reminder } = await callReminder(panel, "create", {
+      title: "Completed example", due: due.toISOString(), allow_manual_completion: true,
+      delivery_mode: "custom", channels: ["persistent_notification"],
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await callReminder(panel, "complete", target);
+      const before = (await callReminder(panel, "get", target)).reminder;
+      expect(before.status).toBe("completed");
+      const saved = await rename(panel, before);
+      expect(saved.occurrence_history).toEqual(before.occurrence_history);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
+  test("a rename keeps the skip on a count-limited series", async ({ page }) => {
+    const panel = await openReminders(page);
+    const date = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+    const { reminder } = await callReminder(panel, "create_recurring", {
+      title: "Limited series", first_reminder: date + "T09:00:42", frequency: "daily",
+      interval: 1, timezone: "Europe/Dublin", occurrence_count: 3,
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      await callReminder(panel, "skip_next", target);
+      const before = (await callReminder(panel, "get", target)).reminder;
+      expect(before.due).not.toBe(reminder.due);
+      await panel.evaluate((element, record) => element._openReminderForm(record), before);
+      const dialog = panel.locator("dialog");
+      const summary = dialog.locator(".behavior-summary");
+      const exact = (value) => panel.evaluate((element, due) => {
+        const day = new Intl.DateTimeFormat(element._hass.locale?.language, {
+          timeZone: "Europe/Dublin", dateStyle: "medium",
+        }).format(new Date(due));
+        return `${day} at 09:00:42 (Europe/Dublin)`;
+      }, value);
+      await expect(summary).toContainText(await exact(before.due));
+      await dialog.locator('[name="interval"]').evaluate((input) => {
+        input.value = "2";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await expect(summary).toContainText(await exact(reminder.due));
+      await dialog.evaluate((host) => host.close());
+      const saved = await rename(panel, before);
+      expect(saved.recurrence).toEqual(before.recurrence);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+
+  test("a missing recipient in the administrator list cannot cause a transfer", async ({ page }) => {
+    const panel = await openReminders(page);
+    const { reminder } = await callReminder(panel, "create", {
+      title: "Owner missing from the list", due: new Date(Date.now() + 86400000).toISOString(),
+    });
+    const target = { reminder_id: reminder.id };
+    try {
+      // Simulate the cached list before a new account arrived. No HA accounts are changed.
+      await panel.evaluate((element) => { element._users = [{ id: "different", name: "Another user" }]; });
+      const saved = await rename(panel, reminder);
+      expect(saved.user_id).toBe(reminder.user_id);
+    } finally { await callReminder(panel, "delete", target); }
+  });
+});
+
+test("relative shortcut refreshes the summary and sends the later instance of a repeated hour", async ({ page }) => {
+  const panel = await openReminders(page);
+  await page.clock.setFixedTime(new Date("2026-10-25T00:55:00Z"));
+  const result = await panel.evaluate(async (element) => {
+    // Keep this clock-controlled check entirely local to the form.
+    element._hass = { ...element._hass, config: { ...element._hass.config, time_zone: "Europe/Dublin" } };
+    const due = [];
+    element._call = async (_op, payload) => { due.push(payload.due); };
+    element._load = async () => {};
+    const dialog = element.shadowRoot.querySelector("dialog");
+    for (const manual of [false, true]) {
+      element._openReminderForm();
+      const form = dialog.querySelector("form");
+      form.elements.title.value = "Repeated hour";
+      form.querySelector('[data-quick="10m"]').click();
+      if (manual) {
+        form.elements.time.value = "02:15";
+        form.elements.time.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      due.push(form.querySelector(".behavior-summary").textContent);
+      await element._saveReminder(dialog, form, null);
+    }
+    return due;
+  });
+  expect(result[0]).toContain("01:05");
+  expect(result[1]).toBe("2026-10-25T01:05:00.000Z");
+  expect(result[2]).toContain("02:15");
+  expect(result[3]).toBe("2026-10-25T02:15:00");
+});
+
+test.describe("disposable preferences", () => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1"
+    || process.env.HA_URL !== "http://localhost:8123", "Requires a disposable HA profile");
+
+  const restore = async (panel, { default_delivery_policy, ...settings }) =>
+    callReminder(panel, "set_preferences", { ...default_delivery_policy, ...settings });
+
+  test("saving preferences preserves quiet channels and warns before pruning", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      const { preferences } = await callReminder(panel, "set_preferences", {
+        channels: ["persistent_notification"], quiet_hours_enabled: true,
+        quiet_hours_channels: ["phone", "voice"], quiet_hours_fallback_channels: [],
+      });
+      await panel.evaluate((element) => element._openPreferences(false));
+      const dialog = panel.locator("dialog");
+      await expect(dialog.locator(".quiet-summary")).toContainText("phone, voice");
+      await expect(dialog.locator(".quiet-summary")).toContainText("Fallback: none");
+      await dialog.locator(".save").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual(preferences);
+
+      await panel.evaluate((element) => element._openPreferences(false));
+      await dialog.locator("details summary").click();
+      await dialog.locator('[name="retention_days"]').fill("1");
+      page.once("dialog", async (confirm) => {
+        expect(confirm.message()).toMatch(/permanently remove/);
+        await confirm.dismiss();
+      });
+      await dialog.locator(".save").click();
+      await expect(dialog).toBeVisible();
+      await dialog.locator(".cancel").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual(preferences);
+    } finally { await restore(panel, original); }
+  });
+
+  test("Use defaults ignores draft edits and keeps a failed save open for retry", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      const { preferences } = await callReminder(panel, "set_preferences", {
+        channels: ["persistent_notification"], configured: false,
+      });
+      await panel.evaluate(async (element) => {
+        await element._openPreferences(true);
+        const call = element._call.bind(element);
+        element._call = async (op, payload) => {
+          if (op === "set_preferences") {
+            element._call = call;
+            throw new Error("Test save failed");
+          }
+          return call(op, payload);
+        };
+      });
+      const dialog = panel.locator("dialog");
+      await dialog.locator("details summary").click();
+      await dialog.locator('[name="retention_days"]').fill("1");
+      await dialog.locator('.channels input[value="phone"]').check();
+      const defaults = dialog.getByRole("button", { name: "Use defaults" });
+      await defaults.click();
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator(".test-result")).toContainText("Test save failed");
+      await defaults.click();
+      await expect(dialog).not.toBeVisible();
+      const saved = (await callReminder(panel, "get_preferences")).preferences;
+      expect(saved).toEqual({ ...preferences, configured: true });
+    } finally { await restore(panel, original); }
+  });
+});
+
+test("real element disconnect invalidates a late response and cleans up subscriptions", async ({ page }) => {
+  const panel = await openReminders(page);
+  const observed = await panel.evaluate(async (live) => {
+    const child = document.createElement(live.localName);
+    const preferences = (await live._hass.callWS({ type: "reminders/get_preferences" })).preferences;
+    let requests = 0, subscriptions = 0, released = 0;
+    const delayed = Promise.withResolvers();
+    const subscribed = Promise.withResolvers();
+    const firstStarted = Promise.withResolvers();
+    const hass = {
+      ...live._hass, user: { ...live._hass.user, is_admin: false },
+      callWS: async (msg) => {
+        if (msg.type === "reminders/get_preferences") {
+          if (++requests === 1) {
+            firstStarted.resolve();
+            return delayed.promise;
+          }
+          return { preferences: { ...preferences, history_retention_days: 90, configured: true } };
+        }
+        return { reminders: [], total: 0 };
+      },
+      connection: {
+        subscribeMessage: async () => {
+          subscriptions++;
+          subscribed.resolve();
+          return () => { released++; };
+        },
+      },
+    };
+    child.hass = hass;
+    document.body.append(child);
+    await firstStarted.promise;
+    child.remove();
+    document.body.append(child);
+    delayed.resolve({ preferences: { ...preferences, history_retention_days: 77, configured: true } });
+    await subscribed.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const days = child._preferences?.history_retention_days;
+    child.hass = hass;
+    child.remove();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { requests, subscriptions, released, days };
+  });
+  expect(observed).toEqual({ requests: 2, subscriptions: 1, released: 1, days: 90 });
+});
+
+
+test("switching tabs during a search sends the typed query on the first request", async ({ page }) => {
+  const panel = await openReminders(page);
+  const query = await panel.evaluate((element) => {
+    const root = element.shadowRoot;
+    const search = root.querySelector('input[type="search"]');
+    const original = element._call.bind(element);
+    const received = Promise.withResolvers();
+    element._call = (action, data) => {
+      if (action === "history") {
+        element._call = original;
+        received.resolve(data.query ?? null);
+      }
+      return original(action, data);
+    };
+    search.value = "current search";
+    search.dispatchEvent(new Event("input"));
+    root.querySelector('[data-view="history"]').click();
+    return received.promise;
+  });
+  expect(query).toBe("current search");
+  await expect(panel.locator('input[type="search"]')).toHaveValue("current search");
+});
+
+test.describe("account changes in a disposable panel", () => {
+  test.skip(process.env.HA_E2E_DISPOSABLE !== "1" || !process.env.HA_OTHER_USER_REMINDER_ID,
+    "Requires both disposable users.");
+
+  test("a failed scope change clears the old cards until a successful retry", async ({ page }) => {
+    const panel = await openReminders(page);
+    const sentinel = panel.getByText("Private administrator sentinel");
+    await expect(sentinel).toBeVisible();
+    await panel.evaluate((element) => {
+      const original = element._call.bind(element);
+      element._call = (action, data) => {
+        if (action === "list" && data.scope === "user") {
+          element._call = original;
+          return Promise.reject(new Error("Test scope change failed"));
+        }
+        return original(action, data);
+      };
+    });
+    await panel.locator(".scope select").first().selectOption("user");
+    await expect(panel.locator("#error")).toContainText("Test scope change failed");
+    await expect(sentinel).toHaveCount(0);
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await expect(panel.locator("#list .loading")).toHaveCount(0);
+    await expect(panel.locator("#error")).toBeEmpty();
+    await panel.locator(".scope select").first().selectOption("mine");
+    await expect(sentinel).toBeVisible();
+  });
+
+  test("changing preferences owner drops an earlier delivery result and hides stale fields", async ({ page }) => {
+    const panel = await openReminders(page);
+    await panel.evaluate(async (element) => {
+      await element._openPreferences(false);
+      const original = element._call.bind(element);
+      const delivery = Promise.withResolvers();
+      const preferences = Promise.withResolvers();
+      element._call = (action, data) => {
+        if (action === "test_delivery") return delivery.promise;
+        if (action === "get_preferences") return preferences.promise.then(() => original(action, data));
+        return original(action, data);
+      };
+      element.finishTest = () => delivery.resolve({ succeeded_channels: ["phone"] });
+      element.finishPreferences = () => preferences.resolve();
+    });
+    const dialog = panel.locator("dialog");
+    await dialog.getByRole("button", { name: "Test phone" }).click();
+    await expect(dialog.locator(".test-result")).toContainText("Sending test");
+    await dialog.locator("#preference-user select").selectOption({ label: "Review ordinary user" });
+    await expect(dialog.locator(".channels")).not.toBeVisible();
+    await expect(dialog.locator(".save")).toBeDisabled();
+    await panel.evaluate((element) => element.finishPreferences());
+    await expect(dialog.locator(".save")).toBeEnabled();
+    await panel.evaluate((element) => element.finishTest());
+    await expect(dialog.locator(".test-result")).toBeEmpty();
+    await expect(dialog.locator(".channels")).toBeVisible();
+    await dialog.locator(".cancel").click();
+  });
 });

@@ -52,6 +52,7 @@ async def async_get_config_entry_diagnostics(
             for reminder in reminders
         ),
         "next_due_scheduled": manager.scheduled_for is not None,
+        **manager.scheduler_health(),
     }
 
 

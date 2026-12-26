@@ -25,6 +25,7 @@ from .manager import ReminderManager, ReminderValidationError
 from .models import (
     AcknowledgementPolicy,
     ActivationType,
+    OccurrenceStatus,
     QuietHoursPolicy,
     Reminder,
     ReminderStatus,
@@ -436,13 +437,13 @@ def _manager(hass: HomeAssistant) -> ReminderManager:
 
 def _compact_reminder(reminder: Reminder) -> dict[str, Any]:
     """Serialize list results without embedding bounded historical occurrences."""
-    result = reminder.to_dict()
-    result["occurrence_history"] = [
-        item
-        for item in result.get("occurrence_history", [])
-        if item.get("status") == "awaiting_acknowledgement"
-    ]
-    return result
+    return reminder.updated(
+        occurrence_history=tuple(
+            item
+            for item in reminder.occurrence_history
+            if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        )
+    ).to_dict()
 
 
 async def _identity(hass: HomeAssistant, context: llm.LLMContext) -> tuple[Actor, str]:

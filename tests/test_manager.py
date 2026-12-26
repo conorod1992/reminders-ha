@@ -384,7 +384,10 @@ async def test_multiple_due_reminders_dispatch_without_head_of_line_blocking(
     both_started = asyncio.Event()
     release = asyncio.Event()
 
-    async def blocked_delivery(reminder_id: str, _now: datetime) -> None:
+    async def blocked_delivery(
+        reminder_id: str, _now: datetime, occurrence_id: str
+    ) -> None:
+        assert occurrence_id == runtime._reminders[reminder_id].current_occurrence_id
         starts.add(reminder_id)
         if len(starts) == 2:
             both_started.set()

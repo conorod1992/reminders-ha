@@ -18,6 +18,10 @@ Each layer has a narrow responsibility:
 ## Contracts that must remain true
 
 - A panel startup belongs to the current connection generation. It may only publish users, preferences, subscriptions, retry state or setup prompts if that generation remains connected.
+- The browser captures `disconnectedCallback` at registration. The core callback calls `_disconnectStartup` on the instance, allowing the startup layer to retire pending requests and timers. Test removal and reinsertion with an actual custom element.
+- Edit forms omit unchanged recipient and date fields. First-run defaults use the original delivery policy. Ordinary preference saves omit advanced channel lists so the server keeps them intact.
+- A reminder save passes its own rule snapshot to the native editor. Scheduled changes submit the ordinary fields and native rules in one command. The shared WebSocket transport never reads rule state from another form.
+- Each dialog opening has its own session. A pending action can report an error or close only its own dialog. A change of user or administrator privileges clears the previous account's data. Replacing the connection for the same user renews subscriptions while keeping an open draft.
 - A subscription resolving **after** disconnect is unsubscribed immediately; it must not replace a newer subscription.
 - Each list request has a monotonically increasing request ID. A filter change, newer refresh, or disconnect invalidates earlier results. Old errors must not clear newer authorized data.
 - A reminder opened from a notification is retrieved through the **authorized** `reminders/get` WebSocket API; an unsuccessful or stale lookup must not publish cached private details.

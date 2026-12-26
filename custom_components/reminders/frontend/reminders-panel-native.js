@@ -9,7 +9,6 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
   const originalOpen = proto._openReminderForm;
   const originalSave = proto._saveReminder;
   const originalTriggerData = proto._triggerData;
-  const originalCall = proto._call;
   const originalSummary = proto._updateBehaviorSummary;
 
   proto._openReminderForm = function (reminder = null, duplicate = null) {
@@ -88,6 +87,7 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
   };
 
   proto._saveReminder = async function (dialog, form, reminder) {
+    if (form?._saving) return;
     if (!form?._nativeRules || form._nativeRules.classic) {
       return originalSave.call(this, dialog, form, reminder);
     }
@@ -106,7 +106,7 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
       return _formError(form, "Add at least one automatic-completion trigger.");
     }
 
-    this._nativeSaveState = {
+    const state = {
       rules: {
         activation: triggered ? _clone(rules.activation) : [],
         completion: completionEnabled ? _clone(rules.completion) : [],
@@ -116,33 +116,14 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
       reminder,
       triggered,
     };
-    try {
-      return await originalSave.call(this, dialog, form, reminder);
-    } finally {
-      this._nativeSaveState = null;
-    }
+    return originalSave.call(this, dialog, form, reminder, state);
   };
 
-  proto._call = async function (action, payload = {}) {
-    const state = this._nativeSaveState;
-    if (!state) return originalCall.call(this, action, payload);
-
+  // Rules belong to one submission. A later editor can use the same panel
+  // while this request is waiting for its WebSocket response.
+  proto._saveNative = function (action, payload, state) {
     const rules = state.rules;
-    if (action === "create_triggered") {
-      const data = _without(payload, [
-        "trigger",
-        "deliver_when",
-        "complete_when",
-        "fire_if_already_matching",
-        "expires_after_seconds",
-        "missed_occurrence_policy",
-      ]);
-      data.activation_triggers = rules.activation;
-      data.completion_triggers = rules.completion;
-      return originalCall.call(this, "create_native_triggered", data);
-    }
-
-    if (action === "update" && state.triggered) {
+    if (state.triggered) {
       const data = _without(payload, [
         "activation_type",
         "trigger",
@@ -154,13 +135,12 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
       ]);
       data.activation_triggers = rules.activation;
       data.completion_triggers = rules.completion;
-      return originalCall.call(this, "update_native_triggered", data);
+      return this._call(action === "update" ? "update_native_triggered" : "create_native_triggered", data);
     }
 
     if (action === "create" || action === "create_recurring") {
       const data = _without(payload, ["deliver_when", "complete_when"]);
-      return originalCall.call(
-        this,
+      return this._call(
         action === "create" ? "create_native_scheduled" : "create_native_recurring",
         {
           ...data,
@@ -171,25 +151,7 @@ if (proto && !proto.__nativeRuleEditorsInstalled) {
       );
     }
 
-    if (action === "update" && !state.triggered) {
-      const currentWasNativeTriggered = Boolean(state.reminder?.activation_triggers?.length);
-      if (currentWasNativeTriggered) {
-        throw new Error(
-          "A native trigger-based reminder cannot be changed directly into a scheduled reminder. Duplicate it as a scheduled reminder instead."
-        );
-      }
-      const data = _without(payload, ["deliver_when", "complete_when"]);
-      const updated = await originalCall.call(this, action, data);
-      await originalCall.call(this, "set_native_rules", {
-        reminder_id: payload.reminder_id,
-        delivery_triggers: rules.deliveryTriggers,
-        delivery_conditions: rules.deliveryConditions,
-        completion_triggers: rules.completion,
-      });
-      return updated;
-    }
-
-    return originalCall.call(this, action, payload);
+    return this._updateNativeScheduled(payload, state);
   };
 
   proto._updateBehaviorSummary = function (form) {

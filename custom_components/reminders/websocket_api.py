@@ -801,23 +801,23 @@ async def websocket_get_preferences(
         vol.Optional("voice_targets", default=[]): vol.All(
             cv.ensure_list, [cv.entity_id]
         ),
-        vol.Optional("require_acknowledgement", default=False): cv.boolean,
+        vol.Optional("require_acknowledgement"): cv.boolean,
         vol.Optional("configured", default=True): cv.boolean,
-        vol.Optional("history_retention_days", default=90): vol.All(
+        vol.Optional("history_retention_days"): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=3650)
         ),
-        vol.Optional("history_max_occurrences", default=250): vol.All(
+        vol.Optional("history_max_occurrences"): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=5000)
         ),
-        vol.Optional("quiet_hours_enabled", default=False): cv.boolean,
-        vol.Optional("quiet_hours_start", default="23:00"): cv.time,
-        vol.Optional("quiet_hours_end", default="07:00"): cv.time,
-        vol.Optional("quiet_hours_channels", default=["voice"]): vol.All(
+        vol.Optional("quiet_hours_enabled"): cv.boolean,
+        vol.Optional("quiet_hours_start"): cv.time,
+        vol.Optional("quiet_hours_end"): cv.time,
+        vol.Optional("quiet_hours_channels"): vol.All(
             cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
         ),
-        vol.Optional(
-            "quiet_hours_fallback_channels", default=["persistent_notification"]
-        ): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
+        vol.Optional("quiet_hours_fallback_channels"): vol.All(
+            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
+        ),
     }
 )
 @async_response

@@ -8,12 +8,14 @@ import {
   historyHighlights,
   localDateTime,
   quickTimeParts,
+  relativeQuickDue,
   recurrenceSummary,
   suggestedStates,
   triggerRepeatSummary,
   upcomingSection,
   relativeTime,
   reminderNextStep,
+  scheduledInstantSummary,
   scheduledLocalSummary,
   zonedInputParts,
 } from "./reminders-utils.js";
@@ -43,9 +45,30 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   set hass(value) {
+    const previous = this._panelOwner || this._hass?.user;
+    const switched = previous && (
+      !value?.user || previous.id !== value.user.id || previous.is_admin !== value.user.is_admin
+    );
+    const reconnected = previous && this._hass?.connection !== value?.connection;
+    if (switched || reconnected) this._stopPanel({ keepDialog: !switched });
+    if (switched) {
+      this._items = [];
+      this._history = [];
+      this._users = [];
+      this._scope = "mine";
+      this._selectedUser = this._query = "";
+      this._preferences = this._linkedReminder = null;
+      this._historyTotal = this._listTotal = 0;
+      this._loadedFilterKey = this._filtersKey = undefined;
+      this._lastListAnnouncement = undefined;
+    }
+    if (switched || !this._panelOwner) {
+      this._panelOwner = value?.user && { id: value.user.id, is_admin: value.user.is_admin };
+    }
     this._hass = value;
+    if (switched && this.isConnected) this._renderShell();
     for (const picker of this.shadowRoot?.querySelectorAll("ha-entity-picker") || []) picker.hass = value;
-    if (this.isConnected && !this._started) this._start();
+    if (value?.user && this.isConnected && !this._started) this._start();
   }
   get hass() { return this._hass; }
   set narrow(value) { this.toggleAttribute("narrow", Boolean(value)); }
@@ -54,13 +77,32 @@ class RemindersManagementPanel extends HTMLElement {
 
   connectedCallback() {
     this._renderShell();
-    if (this._hass && !this._started) this._start();
+    if (this._hass?.user && !this._started) this._start();
   }
 
   disconnectedCallback() {
+    this._stopPanel();
+  }
+
+  _stopPanel({ keepDialog = false } = {}) {
+    // The browser captures lifecycle callbacks when the element is defined.
+    // Delegate so the startup module can retire its in-flight work as well.
+    this._disconnectStartup?.();
+    clearTimeout(this._searchTimer);
+    this._searchTimer = undefined;
+    this._openMenuIds = undefined;
+    if (!keepDialog) {
+      this._pendingActions = undefined;
+      const dialog = this.shadowRoot?.querySelector?.("#dialog");
+      this._cancelSchedulePreview(dialog?.querySelector?.("form"));
+      if (dialog) {
+        dialog._session = dialog._preferencesSession = dialog._deliveryTest = undefined;
+      }
+    }
     if (this._unsubscribe) this._unsubscribe();
     this._unsubscribe = undefined;
     this._started = false;
+    this._loading = true;
   }
 
   async _start() {
@@ -125,6 +167,7 @@ class RemindersManagementPanel extends HTMLElement {
         :is(button,input,select,textarea,summary):focus-visible{outline:3px solid var(--primary-color);outline-offset:3px}
         @media(max-width:420px){.page{padding:12px}.dialog{padding:14px}.top{align-items:stretch}.top h1{width:100%}.top button{flex:1 1 auto}.dialog-actions button{flex:1 1 100%}.card{padding:12px}.actions button{min-height:40px}}
         @media(max-width:720px){.page{padding:16px}.card{grid-template-columns:1fr;gap:8px}.actions{justify-content:flex-start;border-top:1px solid var(--divider-color);padding-top:8px}.fieldrow{grid-template-columns:1fr}.toolbar,.scope{width:100%}.scope select{flex:1}}
+        .preferences-pending{display:none!important}
       </style>
       <main class="page">
         <div class="top"><h1>Reminders</h1><button id="prefs" class="secondary">Preferences</button><button id="add">+ Add reminder</button></div>
@@ -150,7 +193,7 @@ class RemindersManagementPanel extends HTMLElement {
     ].join("|");
     if (host.childElementCount && this._filtersKey === filterKey) {
       const existingSearch = host.querySelector('input[type="search"]');
-      if (existingSearch && this.shadowRoot.activeElement !== existingSearch) {
+      if (existingSearch && !this._searchTimer && this.shadowRoot.activeElement !== existingSearch) {
         existingSearch.value = this._query;
       }
       return;
@@ -172,10 +215,13 @@ class RemindersManagementPanel extends HTMLElement {
     search.type = "search";
     search.placeholder = this._view === "history" ? "Search history" : "Search title or message";
     search.value = this._query;
-    let timer;
     search.oninput = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { this._query = search.value.trim(); this._load(); }, 250);
+      clearTimeout(this._searchTimer);
+      this._query = search.value.trim();
+      this._searchTimer = setTimeout(() => {
+        this._searchTimer = undefined;
+        this._load();
+      }, 250);
     };
     toolbar.append(search);
     if (this._hass?.user?.is_admin) toolbar.append(this._scopeControls());
@@ -206,8 +252,16 @@ class RemindersManagementPanel extends HTMLElement {
   _renderList() {
     const host = this.shadowRoot?.querySelector("#list");
     if (!host) return;
+    const menus = host.querySelectorAll?.("details.overflow");
+    if (menus?.length) {
+      this._openMenuIds = new Set([...menus].filter((menu) => menu.open).map((menu) => menu._reminderId));
+    }
     host.replaceChildren();
     if (this._loading) { host.innerHTML = '<div class="loading">Loading...</div>'; return; }
+    if (this._pageFailed) {
+      if (this._started) host.append(this._action("Try again", () => this._load(), "secondary"));
+      return;
+    }
     const values = this._view === "history" ? this._history : this._items;
     if (this._linkedReminder) {
       const heading = document.createElement("div");
@@ -331,11 +385,13 @@ class RemindersManagementPanel extends HTMLElement {
       actions.append(this._action("Dismiss", () => this._acknowledge(reminder, single.id)));
     }
     const overflow = document.createElement("details"); overflow.className = "overflow"; overflow.innerHTML = '<summary aria-label="More actions">⋮</summary><div class="overflow-menu"></div>';
+    overflow._reminderId = reminder.id;
+    overflow.open = Boolean(this._openMenuIds?.has(reminder.id));
     const menu = overflow.querySelector(".overflow-menu");
     if (!reminder.managed_externally) menu.append(this._action("Edit", () => this._openReminderForm(reminder)));
     menu.append(this._action("Duplicate", () => this._openReminderForm(null, reminder)));
     if (reminder.recurring && (reminder.due || reminder.paused) && !reminder.managed_externally) {
-      menu.append(this._action(reminder.paused ? "Resume series" : "Pause series", () => this._seriesAction(reminder, reminder.paused ? "resume" : "pause")));
+      menu.append(this._action(reminder.paused ? "Resume series" : "Pause series", () => this._runAction(reminder.paused ? "resume" : "pause", { reminder_id: reminder.id })));
       if (!reminder.paused) menu.append(this._action("Skip next", () => this._confirmSkip(reminder)));
     }
     menu.append(this._action("Delete", () => this._confirmDelete(reminder), "danger"));
@@ -455,7 +511,7 @@ class RemindersManagementPanel extends HTMLElement {
     const zone = rule?.timezone || this._hass.config.time_zone;
     const dueParts = rule
       ? { date: rule.anchor_local.slice(0, 10), time: rule.anchor_local.slice(11, 16) }
-      : duplicate
+      : duplicate || (reminder && !reminder.due)
         ? { date: "", time: "" }
         : zonedInputParts(source?.due, zone);
     const dialog = this.shadowRoot.querySelector("#dialog");
@@ -594,11 +650,23 @@ class RemindersManagementPanel extends HTMLElement {
     const expiryPresets = [1800, 3600, 10800];
     form.elements.expires_after_preset.value = expiry == null ? "" : expiryPresets.includes(expiry) ? String(expiry) : "custom";
     form.elements.expires_after_minutes.value = expiry ? Math.ceil(expiry / 60) : 60;
+    // The form displays only minutes. Leave untouched instants, snoozes and
+    // non-minute expiry windows on the server at their original precision.
+    form._initialTimes = Object.fromEntries(
+      ["date", "time", "available_from", "expires_at", "expires_after_preset", "expires_after_minutes"]
+        .map((name) => [name, form.elements[name].value]),
+    );
     form.elements.missed_occurrence_policy.value = source?.missed_occurrence_policy || "remind_on_startup";
     if (this._hass.user?.is_admin) {
       const label = document.createElement("label");
       label.textContent = "Recipient";
       const select = this._userSelect(source?.user_id || this._hass.user.id);
+      if (reminder?.user_id && select.value !== reminder.user_id) {
+        const owner = new Option("Current recipient (not in the user list)", reminder.user_id, true, true);
+        owner.disabled = true;
+        select.add(owner);
+        select.value = reminder.user_id;
+      }
       select.name = "user_id";
       label.append(select);
       dialog.querySelector("#owner").append(label);
@@ -635,19 +703,23 @@ class RemindersManagementPanel extends HTMLElement {
         button.title = "No later-today time is available; choose a date or tomorrow morning.";
       }
       button.onclick = () => {
-        const parts = quickTimeParts(button.dataset.quick, this._hass.config.time_zone);
+        const now = Date.now();
+        const parts = quickTimeParts(button.dataset.quick, this._hass.config.time_zone, now);
         if (!parts) {
           button.disabled = true;
           button.title = "No later-today time is available; choose a date or tomorrow morning.";
           return;
         }
         form.elements.date.value = parts.date; form.elements.time.value = parts.time;
+        form._relativeDue = relativeQuickDue(button.dataset.quick, now);
         for (const other of dialog.querySelectorAll("[data-quick]")) other.classList.toggle("selected", other === button);
+        this._updateBehaviorSummary(form);
       };
     }
     for (const button of dialog.querySelectorAll("[data-days]")) button.onclick = () => {
       const selected = button.dataset.days === "weekday" ? WEEKDAYS.slice(0, 5) : WEEKDAYS.slice(5);
       for (const input of form.querySelectorAll("[name=weekday]")) input.checked = selected.includes(input.value);
+      this._updateBehaviorSummary(form);
     };
     if (form.elements.repeat) form.elements.repeat.onchange = () => this._syncRecurrence(form, form.elements.repeat.checked);
     form.elements.activation_type.onchange = () => this._syncActivation(form);
@@ -668,7 +740,14 @@ class RemindersManagementPanel extends HTMLElement {
     this._syncActivation(form);
     this._syncAdvancedContexts(form);
     this._syncDelivery(dialog);
-    const updateSummary = () => this._updateBehaviorSummary(form);
+    const updateSummary = (event) => {
+      if (["date", "time"].includes(event?.target?.name)) {
+        form._relativeDue = null;
+        for (const button of form.querySelectorAll("[data-quick]")) button.classList.remove("selected");
+        this._syncTimeRequired(form);
+      }
+      this._updateBehaviorSummary(form);
+    };
     form.addEventListener("input", updateSummary);
     form.addEventListener("change", updateSummary);
     updateSummary();
@@ -693,6 +772,7 @@ class RemindersManagementPanel extends HTMLElement {
     };
     dialog.addEventListener("cancel", onCancel);
     dialog.addEventListener("close", () => {
+      this._cancelSchedulePreview(form);
       dialog.removeEventListener("cancel", onCancel);
     }, { once: true });
     form.onsubmit = (event) => { event.preventDefault(); this._saveReminder(dialog, form, reminder); };
@@ -700,11 +780,16 @@ class RemindersManagementPanel extends HTMLElement {
     form.elements.title.focus();
   }
 
-  _showDialog(dialog) {
+  _showDialog(dialog, preferenceSession = undefined) {
+    const session = dialog._session = {};
+    dialog._preferencesSession = preferenceSession;
+    dialog._deliveryTest = undefined;
     const opener = this.shadowRoot?.activeElement;
     const label = dialog.querySelector?.("h2")?.textContent;
     if (label) dialog.setAttribute?.("aria-label", label);
-    dialog.addEventListener?.("close", () => opener?.focus?.(), { once: true });
+    dialog.addEventListener?.("close", () => {
+      if (dialog._session === session && !dialog.open) opener?.focus?.();
+    }, { once: true });
     dialog.showModal();
   }
 
@@ -743,12 +828,20 @@ class RemindersManagementPanel extends HTMLElement {
     form.querySelector("#trigger-activation").classList.toggle("hidden", !triggered);
     for (const item of form.querySelectorAll(".trigger-advanced")) item.classList.toggle("hidden", !triggered);
     form.querySelector(".repeat-toggle")?.classList.toggle("hidden", triggered);
-    form.elements.date.required = !triggered;
-    form.elements.time.required = !triggered;
+    this._syncTimeRequired(form);
     if (triggered && form.elements.repeat) form.elements.repeat.checked = false;
     this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true"));
     this._syncTriggerType(form);
     for (const item of form.querySelectorAll(".context-option")) item.classList.toggle("hidden", triggered);
+  }
+
+  _syncTimeRequired(form) {
+    const original = form._editingReminder;
+    const noSchedule = original?.activation_type === "time" && !original.due && !original.recurring;
+    const required = form.elements.activation_type.value === "time"
+      && (!noSchedule || Boolean(form.elements.date.value || form.elements.time.value));
+    form.elements.date.required = required;
+    form.elements.time.required = required;
   }
 
   _syncTriggerType(form) {
@@ -783,8 +876,10 @@ class RemindersManagementPanel extends HTMLElement {
   }
 
   _recurrenceData(form) {
+    const local = localDateTime(form.elements.date.value, form.elements.time.value);
+    const anchor = form._editingReminder?.recurrence?.anchor_local;
     const data = {
-      first_reminder: localDateTime(form.elements.date.value, form.elements.time.value),
+      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : local,
       frequency: form.elements.frequency.value,
       interval: Number(form.elements.interval.value),
       timezone: form.elements.timezone.value,
@@ -809,7 +904,7 @@ class RemindersManagementPanel extends HTMLElement {
       interval: rule.interval,
       timezone: rule.timezone,
     };
-    if (rule.frequency === "weekly") stored.weekdays = rule.weekdays;
+    if (rule.frequency === "weekly") stored.weekdays = WEEKDAYS.filter((day) => rule.weekdays.includes(day));
     if (rule.frequency === "monthly") {
       stored.monthly_mode = rule.monthly_mode;
       if (rule.monthly_mode === "day_of_month") stored.day_of_month = rule.day_of_month;
@@ -818,8 +913,11 @@ class RemindersManagementPanel extends HTMLElement {
     }
     stored.end_date = rule.end_date || null;
     stored.occurrence_count = rule.occurrence_count || null;
-    const selected = { ...data, first_reminder: String(data.first_reminder).slice(0, 19) };
-    return JSON.stringify(selected) !== JSON.stringify(stored);
+    return Object.entries(stored).some(([key, value]) => {
+      if (key === "first_reminder") return String(data[key]).slice(0, 19) !== value;
+      if (key === "weekdays") return JSON.stringify(data[key]) !== JSON.stringify(value);
+      return (data[key] ?? null) !== value;
+    });
   }
 
   _triggerData(form, prefix = "") {
@@ -905,37 +1003,96 @@ class RemindersManagementPanel extends HTMLElement {
 
   async _previewRecurrence(form) {
     const host = form.querySelector(".preview");
+    const data = this._recurrenceData(form);
+    const request = JSON.stringify(data);
+    host.dataset.request = request;
+    const current = () => form.isConnected && host.dataset.request === request;
     host.classList.remove("hidden");
     host.textContent = "Loading preview...";
     try {
-      const result = await this._call("preview_recurrence", this._recurrenceData(form));
+      const result = await this._call("preview_recurrence", data);
+      if (!current()) return;
       host.textContent = result.occurrences.length
         ? result.occurrences.map((value) => this._formatDate(value)).join(" · ")
         : "This rule has no future occurrences.";
     } catch (error) {
-      host.textContent = error.message || String(error);
+      if (current()) host.textContent = error.message || String(error);
     }
+  }
+
+  _cancelSchedulePreview(form) {
+    if (!form?._schedulePreview) return;
+    clearTimeout(form._schedulePreview.timer);
+    form._schedulePreview = null;
+  }
+
+  _nextOccurrenceSummary(form, rule) {
+    const key = JSON.stringify(rule);
+    if (form._schedulePreview?.key === key) return form._schedulePreview.text;
+    this._cancelSchedulePreview(form);
+    const preview = { key, text: "check the next occurrence with Home Assistant" };
+    form._schedulePreview = preview;
+    const current = () => form.isConnected && form._schedulePreview === preview;
+    preview.timer = setTimeout(async () => {
+      if (!current()) return;
+      try {
+        const { occurrences } = await this._call("preview_recurrence", { ...rule, limit: 1 });
+        if (!current()) return;
+        preview.text = occurrences.length
+          ? `schedule the next occurrence ${scheduledInstantSummary(occurrences[0], rule.timezone, this._hass.locale?.language)}`
+          : "have no future occurrences with this schedule";
+      } catch {
+        if (!current()) return;
+        preview.text = "need a valid repeat schedule to show the next occurrence";
+      }
+      this._updateBehaviorSummary(form);
+    }, 250);
+    return preview.text;
   }
 
   _updateBehaviorSummary(form) {
     const list = form.querySelector(".behavior-summary ul");
     const triggered = form.elements.activation_type.value === "trigger";
     const recurring = !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true");
+    const original = form._editingReminder;
+    const completeTime = form.elements.date.value && form.elements.time.value;
+    const rule = recurring && completeTime ? this._recurrenceData(form) : null;
+    const changed = rule && this._recurrenceChanged(rule, original?.recurrence);
+    const preview = form.querySelector(".preview");
+    if (preview?.dataset.request && preview.dataset.request !== JSON.stringify(rule)) {
+      delete preview.dataset.request;
+      preview.classList.add("hidden");
+    }
+    if (!changed || original?.paused) this._cancelSchedulePreview(form);
     const lines = [];
     if (triggered) lines.push(`activate when the selected ${form.elements.trigger_type.value.replaceAll("_", " ")} condition happens`);
-    else if (form.elements.date.value && form.elements.time.value) {
+    else if (completeTime) {
       const timezone = recurring ? (form.elements.timezone.value || this._hass.config.time_zone) : this._hass.config.time_zone;
-      lines.push(`remind you ${scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, this._hass.locale?.language)}`);
+      const language = this._hass.locale?.language;
+      const unchanged = original && original.activation_type !== "trigger" && (recurring
+        ? !changed
+        : !form._relativeDue && form.elements.date.value === form._initialTimes?.date
+          && form.elements.time.value === form._initialTimes?.time);
+      if (original?.paused) lines.push("stay paused until you resume the series");
+      else if (changed) lines.push(this._nextOccurrenceSummary(form, rule));
+      else if (unchanged && original.status === "waiting_for_context") lines.push("keep the current occurrence while checking its delivery rules");
+      else if (unchanged && (!original.due || original.status !== "pending")) lines.push("keep the current status without scheduling another delivery");
+      else {
+        const instant = unchanged ? original.due : form._relativeDue;
+        const next = instant
+          ? scheduledInstantSummary(instant, timezone, language)
+          : scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, language);
+        lines.push(`schedule the next occurrence ${next}`);
+      }
+    } else if (form._editingReminder) lines.push("keep the current status without scheduling another delivery");
+    const recipient = form.elements.user_id;
+    if (recipient?.selectedOptions.length) {
+      const transfer = form._editingReminder && recipient.value !== form._editingReminder.user_id;
+      lines.push(`${transfer ? "transfer this reminder and its history to" : "keep this reminder for"} ${recipient.selectedOptions[0].text}`);
     }
     if (recurring) {
-      if (form._editingReminder?.recurrence) {
-        const selected = this._recurrenceData(form);
-        selected.end_date = form.elements.end_date.value || null;
-        selected.occurrence_count = form.elements.occurrence_count.value
-          ? Number(form.elements.occurrence_count.value) : null;
-        if (this._recurrenceChanged(selected, form._editingReminder.recurrence)) {
-          lines.push("changing the repeat schedule will recalculate the next occurrence; previous history is kept");
-        }
+      if (changed && original?.recurrence) {
+        lines.push("keep previous history when the repeat schedule changes");
       }
       const frequency = form.elements.frequency.value;
       const interval = Number(form.elements.interval.value || 1);
@@ -950,8 +1107,10 @@ class RemindersManagementPanel extends HTMLElement {
     list.replaceChildren(...lines.map((text) => { const item = document.createElement("li"); item.textContent = text; return item; }));
   }
 
-  async _saveReminder(dialog, form, reminder) {
+  async _saveReminder(dialog, form, reminder, nativeState = null) {
     if (form._saving) return;
+    const session = dialog._session;
+    const active = () => dialog._session === session && dialog.open !== false;
     form._saving = true;
     const save = form.querySelector("[type=submit]");
     const errorHost = form.querySelector(".form-error");
@@ -974,7 +1133,16 @@ class RemindersManagementPanel extends HTMLElement {
       ? Number(form.elements.expires_after_minutes.value) * 60
       : Number(expiryPreset);
     else if (!triggered && reminder) data.expires_after_seconds = null;
-    if (form.elements.user_id) data.user_id = form.elements.user_id.value;
+    if (reminder && form._initialTimes
+        && form.elements.expires_after_preset.value === form._initialTimes.expires_after_preset
+        && form.elements.expires_after_minutes.value === form._initialTimes.expires_after_minutes) {
+      delete data.expires_after_seconds;
+    }
+    const recipient = form.elements.user_id;
+    if (recipient && (!reminder || recipient.value !== reminder.user_id)) {
+      if (reminder && !globalThis.confirm(`Transfer this reminder and its history to ${recipient.selectedOptions[0].text}?`)) return;
+      data.user_id = recipient.value;
+    }
     if (data.delivery_mode === "custom") {
       data.channels = [...form.querySelectorAll("[name=channel]:checked")].map((input) => input.value);
       data.notify_targets = this._selected(form.elements.notify_targets);
@@ -995,10 +1163,10 @@ class RemindersManagementPanel extends HTMLElement {
       data.cooldown_seconds = form.elements.cooldown_preset.value === "custom" ? Number(form.elements.cooldown_seconds.value) : Number(form.elements.cooldown_preset.value);
       if (form.elements.trigger_description.value) data.trigger_description = form.elements.trigger_description.value;
       else if (reminder) data.trigger_description = null;
-      if (form.elements.available_from.value) data.available_from = form.elements.available_from.value;
-      else if (reminder) data.available_from = null;
-      if (form.elements.expires_at.value) data.expires_at = form.elements.expires_at.value;
-      else if (reminder) data.expires_at = null;
+      for (const name of ["available_from", "expires_at"]) {
+        const value = form.elements[name].value;
+        if (reminder ? value !== form._initialTimes?.[name] : value) data[name] = value || null;
+      }
     } else {
       if (recurring) {
         const recurrenceData = this._recurrenceData(form);
@@ -1007,20 +1175,28 @@ class RemindersManagementPanel extends HTMLElement {
           recurrenceData.occurrence_count = form.elements.occurrence_count.value ? Number(form.elements.occurrence_count.value) : null;
         }
         if (!reminder || this._recurrenceChanged(recurrenceData, reminder.recurrence)) Object.assign(data, recurrenceData);
-      } else data.due = localDateTime(form.elements.date.value, form.elements.time.value);
+      } else if (!reminder || reminder.activation_type === "trigger" || form._relativeDue
+          || form.elements.date.value !== form._initialTimes?.date
+          || form.elements.time.value !== form._initialTimes?.time) {
+        data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);
+      }
       if (recurring) data.missed_occurrence_policy = form.elements.missed_occurrence_policy.value;
     }
       if (reminder) {
         data.reminder_id = reminder.id;
         data.activation_type = triggered ? "trigger" : "time";
-        await this._call("update", data);
-      } else await this._call(triggered ? "create_triggered" : recurring ? "create_recurring" : "create", data);
+      }
+      const action = reminder ? "update" : triggered ? "create_triggered" : recurring ? "create_recurring" : "create";
+      if (nativeState) await this._saveNative(action, data, nativeState);
+      else await this._call(action, data);
+      if (!active()) return;
       // Close once committed. A refresh error must not imply that Save failed:
       // retrying Create at that point would produce a duplicate reminder.
       dialog.close();
       try { await this._load(); }
       catch (error) { this._showError(error); }
     } catch (error) {
+      if (!active()) return;
       errorHost.textContent = error?.message || String(error);
       errorHost.classList.remove("hidden");
       errorHost.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1053,11 +1229,45 @@ class RemindersManagementPanel extends HTMLElement {
     this._showDialog(dialog);
   }
 
-  async _doSnooze(dialog, reminder, data) {
-    try { await this._call("snooze", { reminder_id: reminder.id, ...(dialog._snoozeOccurrenceId ? { occurrence_id: dialog._snoozeOccurrenceId } : {}), ...data }); }
-    catch (error) { this._dialogError(dialog, error); return; }
-    dialog.close();
-    try { await this._load(); } catch (error) { this._showError(error); }
+  _doSnooze(dialog, reminder, data) {
+    return this._runAction("snooze", {
+      reminder_id: reminder.id,
+      ...(dialog._snoozeOccurrenceId ? { occurrence_id: dialog._snoozeOccurrenceId } : {}),
+      ...data,
+    }, dialog);
+  }
+
+  async _runAction(command, payload, dialog = null) {
+    const generation = this._startupGeneration;
+    const session = dialog?._session;
+    const pending = this._pendingActions ??= new Set();
+    const key = JSON.stringify([command, payload.reminder_id, payload.occurrence_id]);
+    if (session?.busy || pending.has(key)) return;
+    pending.add(key);
+    if (session) session.busy = true;
+    const controls = dialog?.querySelectorAll?.("button:not(.cancel)") || [];
+    const current = () => generation === this._startupGeneration
+      && dialog?._session === session && dialog?.open !== false;
+    for (const control of controls) control.disabled = true;
+    try {
+      await this._call(command, payload);
+    } catch (error) {
+      if (current()) {
+        if (dialog) this._dialogError(dialog, error);
+        else this._showError(error);
+      }
+      return;
+    } finally {
+      pending.delete(key);
+      if (session) session.busy = false;
+      for (const control of controls) control.disabled = false;
+    }
+    if (!current()) return;
+    // The change is committed. A failed list refresh must not invite the
+    // user to repeat the action, especially a skip or a snooze.
+    dialog?.close();
+    try { await this._load(); }
+    catch (error) { if (generation === this._startupGeneration) this._showError(error); }
   }
 
   _dialogError(dialog, error) {
@@ -1066,79 +1276,44 @@ class RemindersManagementPanel extends HTMLElement {
     host.textContent = error?.message || String(error);
   }
 
-  async _retryFailed(reminder) {
-    // Reuse the existing durable rescheduling path and owner checks.
-    // It creates a new occurrence while retaining the failed attempt in history.
-    try {
-      await this._call("snooze", {
-        reminder_id: reminder.id,
-        due: new Date().toISOString(),
-      });
-      await this._load();
-    } catch (error) { this._showError(error); }
+  _retryFailed(reminder) {
+    return this._runAction("snooze", { reminder_id: reminder.id, due: new Date().toISOString() });
   }
 
-  async _acknowledge(reminder, occurrenceId) {
-    try { await this._call("acknowledge", { reminder_id: reminder.id, occurrence_id: occurrenceId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _acknowledge(reminder, occurrenceId) {
+    return this._runAction("acknowledge", { reminder_id: reminder.id, occurrence_id: occurrenceId });
   }
 
-  async _complete(reminder, occurrenceId) {
-    try { await this._call("complete", { reminder_id: reminder.id, occurrence_id: occurrenceId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _complete(reminder, occurrenceId) {
+    return this._runAction("complete", { reminder_id: reminder.id, occurrence_id: occurrenceId });
   }
 
-  async _externalAction(reminder, occurrenceId, externalActionId) {
-    try { await this._call("external_action", { reminder_id: reminder.id, occurrence_id: occurrenceId, external_action_id: externalActionId }); await this._load(); }
-    catch (error) { this._showError(error); }
+  _externalAction(reminder, occurrenceId, externalActionId) {
+    return this._runAction("external_action", {
+      reminder_id: reminder.id, occurrence_id: occurrenceId, external_action_id: externalActionId,
+    });
   }
 
   _confirmDelete(reminder) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     dialog.innerHTML = `<div class="dialog"><h2>Delete reminder?</h2><p>${reminder.recurring ? "This removes the whole series and its retained history." : "This reminder will be permanently removed."}</p><div class="dialog-actions"><button class="secondary cancel">Cancel</button><button class="danger confirm">Delete</button></div></div>`;
     dialog.querySelector(".cancel").onclick = () => dialog.close();
-    dialog.querySelector(".confirm").onclick = async () => {
-      try { await this._call("delete", { reminder_id: reminder.id }); dialog.close(); await this._load(); }
-      catch (error) { this._dialogError(dialog, error); }
-    };
+    dialog.querySelector(".confirm").onclick = () => this._runAction("delete", { reminder_id: reminder.id }, dialog);
     this._showDialog(dialog);
-  }
-
-  async _seriesAction(reminder, action, dialog = null) {
-    try {
-      await this._call(action, { reminder_id: reminder.id });
-    } catch (error) {
-      if (dialog) this._dialogError(dialog, error); else this._showError(error);
-      return false;
-    }
-    // The action is committed. A subsequent refresh failure must not invite
-    // another click that could skip an additional occurrence.
-    try { await this._load(); }
-    catch (error) { this._showError(error); }
-    return true;
   }
 
   _confirmSkip(reminder) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     dialog.innerHTML = `<div class="dialog"><h2>Skip next occurrence?</h2><p>Skip <strong>${this._formatDate(reminder.scheduled_due || reminder.due)}</strong>?</p><p class="hint">The series will continue normally from the following scheduled occurrence.</p><div class="dialog-actions"><button class="secondary cancel">Cancel</button><button class="confirm">Skip next</button></div></div>`;
     dialog.querySelector(".cancel").onclick = () => dialog.close();
-    const confirm = dialog.querySelector(".confirm");
-    confirm.onclick = async () => {
-      if (confirm.disabled) return;
-      confirm.disabled = true;
-      try {
-        if (await this._seriesAction(reminder, "skip_next", dialog)) dialog.close();
-      } finally {
-        confirm.disabled = false;
-      }
-    };
+    dialog.querySelector(".confirm").onclick = () => this._runAction("skip_next", { reminder_id: reminder.id }, dialog);
     this._showDialog(dialog);
   }
 
   async _openPreferences(firstRun) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     let target = this._hass.user.id;
-    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours for voice</span></label><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
+    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
     if (this._hass.user.is_admin && !firstRun) {
       const label = document.createElement("label"); label.textContent = "Preferences for";
       const select = this._userSelect(target); label.append(select); dialog.querySelector("#preference-user").append(label);
@@ -1146,30 +1321,46 @@ class RemindersManagementPanel extends HTMLElement {
     }
     const preferenceSession = Symbol();
     dialog._preferencesSession = preferenceSession;
+    dialog.addEventListener?.("close", () => {
+      if (!dialog.open && dialog._preferencesSession === preferenceSession) {
+        dialog._preferencesSession = undefined;
+        dialog._preferencesOwner = null;
+        dialog._deliveryTest = undefined;
+      }
+    }, { once: true });
     let preferenceRequest = 0;
     const load = async (userId) => {
       target = userId;
       const request = ++preferenceRequest;
       dialog._preferencesOwner = null;
+      dialog._originalPreferences = null;
+      dialog._deliveryTest = undefined;
+      dialog.querySelector(".test-result").textContent = "";
+      dialog.querySelector(".action-error")?.remove?.();
+      const fields = dialog.querySelectorAll(".form > :not(#preference-user):not(.test-result)");
+      for (const field of fields) field.classList.add("preferences-pending");
+      if (firstRun) dialog.querySelector(".cancel").disabled = true;
       for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = true;
       try {
         const prefs = (await this._call("get_preferences", { user_id: userId })).preferences;
         if (request !== preferenceRequest || dialog._preferencesSession !== preferenceSession || !dialog.open) return;
         this._populatePreferences(dialog, prefs);
+        dialog._originalPreferences = prefs;
         dialog._preferencesOwner = userId;
+        for (const field of fields) field.classList.remove("preferences-pending");
+        if (firstRun) dialog.querySelector(".cancel").disabled = false;
         for (const button of dialog.querySelectorAll(".save,[data-test]")) button.disabled = false;
       } catch (error) { if (request === preferenceRequest && dialog._preferencesSession === preferenceSession && dialog.open) this._dialogError(dialog, error); }
     };
     dialog.querySelector(".cancel").onclick = async () => {
-      if (firstRun && dialog._preferencesOwner === target) await this._savePreferences(dialog, target, true);
-      dialog.close();
+      if (!firstRun || await this._savePreferences(dialog, target, true)) dialog.close();
     };
     dialog.querySelector(".save").onclick = async () => {
-      if (await this._savePreferences(dialog, target, true)) dialog.close();
+      if (await this._savePreferences(dialog, target)) dialog.close();
     };
     for (const button of dialog.querySelectorAll("[data-test]")) button.onclick = () => this._testDelivery(dialog, target, button.dataset.test);
     if (!this._hass.user?.is_admin) dialog.querySelector(".mobile-app-label")?.classList.add("hidden");
-    this._showDialog(dialog);
+    this._showDialog(dialog, preferenceSession);
     await load(target);
   }
 
@@ -1190,6 +1381,13 @@ class RemindersManagementPanel extends HTMLElement {
     }
     dialog.querySelector("[name=require_acknowledgement]").checked = prefs.require_acknowledgement;
     dialog.querySelector("[name=quiet_enabled]").checked = prefs.quiet_hours_enabled;
+    const describe = (keys) => keys.map((key) => ({
+      phone: "phone", voice: "voice", persistent_notification: "Home Assistant alerts",
+    })[key] || key).join(", ") || "none";
+    dialog.querySelector(".quiet-summary").textContent =
+      `Quiet channels: ${describe(prefs.quiet_hours_channels || ["voice"])}. `
+      + `Fallback: ${describe(prefs.quiet_hours_fallback_channels || ["persistent_notification"])}. `
+      + "Change these channels with the set_user_preferences action.";
     dialog.querySelector("[name=quiet_start]").value = prefs.quiet_hours_start;
     dialog.querySelector("[name=quiet_end]").value = prefs.quiet_hours_end;
     dialog.querySelector("[name=retention_days]").value = prefs.history_retention_days;
@@ -1213,23 +1411,47 @@ class RemindersManagementPanel extends HTMLElement {
     };
   }
 
-  async _savePreferences(dialog, target) {
-    if (dialog._preferencesOwner !== target || dialog._preferencesSaving) return false;
-    dialog._preferencesSaving = true;
+  async _savePreferences(dialog, target, useDefaults = false) {
+    const session = dialog._preferencesSession;
+    if (!session || dialog._preferencesOwner !== target || dialog._preferencesSaving === session) return false;
+    const original = dialog._originalPreferences;
+    const current = () => dialog.open !== false && dialog._preferencesSession === session
+      && dialog._preferencesOwner === target;
+    dialog._preferencesSaving = session;
+    const controls = dialog.querySelectorAll?.("#preference-user select, .save, .cancel, [data-test]") || [];
+    for (const control of controls) control.disabled = true;
+    dialog._deliveryTest = undefined;
     try {
-      const result = await this._call("set_preferences", this._preferencesPayload(dialog, target));
+      const payload = useDefaults
+        ? { user_id: target, ...original.default_delivery_policy, configured: true }
+        : this._preferencesPayload(dialog, target);
+      if (!useDefaults && original && (
+        payload.history_retention_days < original.history_retention_days
+        || payload.history_max_occurrences < original.history_max_occurrences
+      ) && !globalThis.confirm("Reducing history limits can permanently remove older occurrences when you save. Continue?")) return false;
+      const result = await this._call("set_preferences", payload);
+      if (!current()) return false;
       if (target === this._hass.user.id) this._preferences = result.preferences;
       return true;
     } catch (error) {
+      if (!current()) return false;
       const host = dialog.querySelector(".test-result");
       if (host) { host.className = "test-result hint"; host.textContent = error.message || String(error); }
       else this._showError(error);
       return false;
-    } finally { dialog._preferencesSaving = false; }
+    } finally {
+      if (dialog._preferencesSaving === session) {
+        dialog._preferencesSaving = undefined;
+        for (const control of controls) control.disabled = false;
+      }
+    }
   }
 
   async _testDelivery(dialog, target, channel) {
     if (dialog._preferencesOwner !== target) return;
+    const request = Symbol();
+    dialog._deliveryTest = request;
+    const current = () => dialog._deliveryTest === request && dialog._preferencesOwner === target;
     const values = this._preferencesPayload(dialog, target);
     const payload = {
       user_id: target,
@@ -1241,6 +1463,7 @@ class RemindersManagementPanel extends HTMLElement {
     const resultHost = dialog.querySelector(".test-result"); resultHost.textContent = "Sending test...";
     try {
       const result = await this._call("test_delivery", payload);
+      if (!current()) return;
       const succeeded = result.succeeded_channels || [];
       const failed = result.failed_channels || [];
       resultHost.className = failed.length ? "test-result hint" : "test-result success";
@@ -1249,7 +1472,11 @@ class RemindersManagementPanel extends HTMLElement {
         failed.length ? `Failed: ${failed.join(", ")}` : "",
         !succeeded.length && !failed.length ? "No delivery channels were attempted." : "",
       ].filter(Boolean).join(" · ");
-    } catch (error) { resultHost.className = "test-result hint"; resultHost.textContent = error.message || String(error); }
+    } catch (error) {
+      if (!current()) return;
+      resultHost.className = "test-result hint";
+      resultHost.textContent = error.message || String(error);
+    }
   }
 
   _userSelect(selected) {

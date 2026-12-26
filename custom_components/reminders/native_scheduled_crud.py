@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import Any
 
 from homeassistant.util import dt as dt_util
 
 from .manager import (
     ReminderValidationError,
-    _coerce_escalation,
-    _find_occurrence,
-    _new_occurrence,
-    _normalize_due,
-    _replace_occurrence,
-    _rotate_notification_action_tokens,
+    _apply_occurrence_edits,
+    _apply_schedule_change,
+    _normalize_edit_policies,
+    _normalize_schedule_edit,
     _validate_expiry_window,
     _validate_external_actions,
     _validate_message,
@@ -25,8 +22,6 @@ from .manager import (
 from .models import (
     ActivationType,
     MissedOccurrencePolicy,
-    Occurrence,
-    OccurrenceStatus,
     Reminder,
     ReminderStatus,
 )
@@ -35,7 +30,6 @@ from .native_automation import (
     async_validate_native_triggers,
 )
 from .native_manager import NativeReminderManager, _validate_native_rule_resources
-from .recurrence import RecurrenceRule, first_due, occurrence_number
 
 
 async def async_update_native_scheduled(
@@ -56,14 +50,14 @@ async def async_update_native_scheduled(
     both halves first, builds one candidate Reminder, and persists it exactly
     once before any runtime subscriptions are changed.
     """
-    _validate_native_rule_resources(
+    rules = _validate_native_rule_resources(
         delivery_triggers=delivery_triggers,
         delivery_conditions=delivery_conditions,
         completion_triggers=completion_triggers,
     )
-    await async_validate_native_triggers(manager._hass, delivery_triggers)
-    await async_validate_native_conditions(manager._hass, delivery_conditions)
-    await async_validate_native_triggers(manager._hass, completion_triggers)
+    await async_validate_native_triggers(manager._hass, rules["delivery_triggers"])
+    await async_validate_native_conditions(manager._hass, rules["delivery_conditions"])
+    await async_validate_native_triggers(manager._hass, rules["completion_triggers"])
 
     expiry_window_changed = "expires_after_seconds" in changes
     async with manager._lock:
@@ -117,8 +111,7 @@ async def async_update_native_scheduled(
                 bool(changes.get("managed_externally", current.managed_externally)),
             )
         _validate_policy(changes.get("delivery_policy"))
-        if "escalation" in changes:
-            changes["escalation"] = _coerce_escalation(changes["escalation"])
+        _normalize_edit_policies(changes)
         if "missed_occurrence_policy" in changes:
             changes["missed_occurrence_policy"] = MissedOccurrencePolicy(
                 changes["missed_occurrence_policy"]
@@ -130,144 +123,33 @@ async def async_update_native_scheduled(
 
         now = dt_util.utcnow()
         history = list(current.occurrence_history)
-        active = _find_occurrence(current, current.current_occurrence_id)
         time_rearmed = False
-        if "due" in changes and current.recurrence is None:
-            normalized_due = _normalize_due(changes["due"])
-            if normalized_due == (
-                current.scheduled_due
-                or (active.scheduled_due if active is not None else None)
-            ):
-                changes.pop("due")
-            else:
-                changes["due"] = normalized_due
+        _normalize_schedule_edit(current, changes)
 
         # An edit to the complete delivery-rule snapshot rearms a context wait.
         # Normalizing the active occurrence to scheduled lets the new rule set be
         # evaluated cleanly after the single commit, including when all rules are
         # removed from an already-due reminder.
-        if active is not None and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT:
-            time_rearmed = True
-            active = active.updated(
-                status=OccurrenceStatus.SCHEDULED,
-                context_eligible_at=None,
-                expires_at=None,
-            )
-            history = _replace_occurrence(history, active)
-
-        if "recurrence" in changes:
-            recurrence = changes["recurrence"]
-            if not isinstance(recurrence, RecurrenceRule):
-                raise ReminderValidationError("Recurrence rule is invalid")
-            next_due = first_due(recurrence, now)
-            if active and active.status in {
-                OccurrenceStatus.SCHEDULED,
-                OccurrenceStatus.WAITING_FOR_CONTEXT,
-            }:
-                history = _replace_occurrence(
-                    history, active.updated(status=OccurrenceStatus.CANCELLED)
-                )
-            if current.paused:
-                changes.update(
-                    activation_type=ActivationType.TIME,
-                    trigger=None,
-                    trigger_summary=None,
-                    due=None,
-                    scheduled_due=None,
-                    current_occurrence_id=None,
-                    status=ReminderStatus.PAUSED,
-                )
-            else:
-                time_rearmed = True
-                new_occurrence = _new_occurrence(next_due)
-                history.append(new_occurrence)
-                changes.update(
-                    activation_type=ActivationType.TIME,
-                    trigger=None,
-                    trigger_summary=None,
-                    due=next_due,
-                    scheduled_due=next_due,
-                    current_occurrence_id=new_occurrence.id,
-                    current_occurrence_number=occurrence_number(recurrence, next_due),
-                )
-        elif "due" in changes:
-            if current.recurrence is not None:
-                raise ReminderValidationError(
-                    "Recurring due time is derived from its recurrence rule"
-                )
-            time_rearmed = True
-            new_due = _normalize_due(changes["due"])
-            changes["due"] = new_due
-            if active and active.status is OccurrenceStatus.SCHEDULED:
-                history = _replace_occurrence(
-                    history,
-                    active.updated(scheduled_due=new_due, due=new_due),
-                )
-            else:
-                new_occurrence = _new_occurrence(new_due)
-                history.append(new_occurrence)
-                changes["current_occurrence_id"] = new_occurrence.id
-            changes.update(
-                activation_type=ActivationType.TIME,
-                trigger=None,
-                trigger_summary=None,
-                status=ReminderStatus.PENDING,
-            )
-        else:
-            changes.update(
-                activation_type=ActivationType.TIME,
-                trigger=None,
-                trigger_summary=None,
-            )
-
-        if "escalation" in changes:
-            policy = changes["escalation"]
-            rewritten: list[Occurrence] = []
-            for item in history:
-                if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT:
-                    rewritten.append(
-                        item.updated(
-                            next_escalation_at=(
-                                now + timedelta(minutes=policy.initial_delay_minutes)
-                                if policy is not None
-                                else None
-                            ),
-                            escalation_attempt_count=0,
-                            escalation_history=(),
-                        )
-                    )
-                else:
-                    rewritten.append(item)
-            history = rewritten
-
-        if (
-            "expires_after_seconds" in changes
-            and active is not None
-            and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT
-        ):
-            history = _replace_occurrence(
-                history,
-                active.updated(
-                    expires_at=(
-                        active.scheduled_due
-                        + timedelta(seconds=changes["expires_after_seconds"])
-                        if changes["expires_after_seconds"] is not None
-                        else None
-                    )
-                ),
-            )
-
-        if changes.get("user_id", current.user_id) != current.user_id:
-            history = _rotate_notification_action_tokens(history)
+        gate_changed = (
+            rules["delivery_triggers"] != current.delivery_triggers
+            or rules["delivery_conditions"] != current.delivery_conditions
+            or current.deliver_when is not None
+        )
+        if "recurrence" in changes or "due" in changes:
+            history, time_rearmed = _apply_schedule_change(current, changes, now)
+        history, time_rearmed = _apply_occurrence_edits(
+            current, changes, history, now, time_rearmed, gate_changed=gate_changed
+        )
         changes["occurrence_history"] = tuple(history)
         changes.setdefault(
             "status", ReminderStatus.PENDING if time_rearmed else current.status
         )
         changes.update(
+            activation_type=ActivationType.TIME,
+            trigger=None,
+            trigger_summary=None,
             activation_triggers=(),
-            delivery_triggers=tuple(dict(item) for item in delivery_triggers),
-            delivery_conditions=tuple(dict(item) for item in delivery_conditions),
-            completion_triggers=tuple(dict(item) for item in completion_triggers),
+            **rules,
             # Saving through the HA-native editor is an explicit conversion away
             # from the legacy single-rule fields. Keeping both would allow stale
             # classic rules to continue affecting delivery/completion.

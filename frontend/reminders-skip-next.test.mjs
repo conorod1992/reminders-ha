@@ -23,6 +23,7 @@ function setup() {
     showModal() {},
     close() { this.closeCount++; },
     querySelector(selector) { return { ".cancel": cancel, ".confirm": confirm }[selector]; },
+    querySelectorAll() { return [confirm]; },
     set innerHTML(value) { this.markup = value; },
   };
   panel.shadowRoot = { querySelector: () => dialog };
@@ -75,4 +76,54 @@ test("skip cannot be submitted twice while the first request is pending", async 
   await Promise.all([first, second]);
   assert.equal(calls, 1);
   assert.equal(dialog.closeCount, 1);
+});
+
+
+for (const rejected of [false, true]) {
+  test("late skip " + (rejected ? "error" : "success") + " cannot affect a replacement dialog", async () => {
+    const { panel, dialog, confirm } = setup();
+    let finish;
+    panel._call = () => new Promise((resolve, reject) => {
+      finish = () => rejected ? reject(new Error("Earlier action failed")) : resolve();
+    });
+    const first = confirm.onclick();
+    dialog.close();
+    panel._showDialog(dialog);
+    finish();
+    await first;
+    assert.equal(dialog.closeCount, 1);
+    assert.equal(panel.lastError, undefined);
+  });
+}
+
+test("multiple snooze choices cannot submit two requests before the first settles", async () => {
+  const { panel, dialog } = setup();
+  const actions = [];
+  let finish;
+  const waiting = new Promise((resolve) => { finish = resolve; });
+  panel._call = async (action, data) => {
+    actions.push([action, data]);
+    await waiting;
+  };
+  dialog._snoozeOccurrenceId = "selected";
+  const first = panel._doSnooze(dialog, {id: "item"}, {duration_seconds: 600});
+  const second = panel._doSnooze(dialog, {id: "item"}, {duration_seconds: 1800});
+  finish();
+  await Promise.all([first, second]);
+  assert.deepEqual(actions, [["snooze", {reminder_id: "item", occurrence_id: "selected", duration_seconds: 600}]]);
+  assert.equal(dialog.closeCount, 1);
+});
+
+test("a successful deletion stays committed when a refresh fails", async () => {
+  const { panel, dialog, confirm } = setup();
+  panel._confirmDelete({ id: "item" });
+  let calls = 0, actionError;
+  panel._call = async () => { calls++; };
+  panel._load = async () => { throw new Error("Refresh failed"); };
+  panel._dialogError = (_, error) => { actionError = error; };
+  await Promise.all([confirm.onclick(), confirm.onclick()]);
+  assert.equal(calls, 1);
+  assert.equal(dialog.closeCount, 1);
+  assert.equal(actionError, undefined);
+  assert.match(panel.lastError.message, /Refresh failed/);
 });

@@ -395,3 +395,37 @@ test("history refresh preserves depth beyond one server page", async () => {
   assert.equal(panel._history.length, 350);
   assert.deepEqual(calls.map(x => [x.offset,x.limit]), [[0,200],[200,150]]);
 });
+
+
+for (const view of ["all", "history"]) {
+  test(`a failed ${view} request cannot display the previous user's results`, async () => {
+    const panel = makePanel();
+    panel._view = view;
+    panel._scope = "user";
+    panel._selectedUser = "first";
+    panel._linkedReminderId = "notification";
+    panel._call = async (command) => command === "get"
+      ? { reminder: { id: "notification" } }
+      : { reminders: [{ id: "private" }], history: [{ id: "private" }], total: 1 };
+    await panel._load();
+    panel._selectedUser = "second";
+    panel._call = async () => { throw new Error("Cannot load this page"); };
+    assert.equal(await panel._load(), false);
+    assert.deepEqual(view === "history" ? panel._history : panel._items, []);
+    assert.equal(view === "history" ? panel._historyTotal : panel._listTotal, 0);
+    assert.equal(panel._linkedReminder, null);
+    assert.equal(panel._linkedReminderId, "notification");
+    assert.equal(panel._testError.message, "Cannot load this page");
+  });
+}
+
+test("a failed request for more rows keeps the already loaded page", async () => {
+  const panel = makePanel();
+  panel._items = [{ id: "first" }];
+  panel._listTotal = 2;
+  panel._call = async () => { throw new Error("Connection interrupted"); };
+  assert.equal(await panel._load({ appendList: true }), false);
+  assert.deepEqual(panel._items, [{ id: "first" }]);
+  assert.equal(panel._listTotal, 2);
+  assert.equal(panel._listLoadingMore, false);
+});

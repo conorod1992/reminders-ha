@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,11 +17,8 @@ from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.typing import ConfigType
 
 from .models import (
-    ActivationType,
-    OccurrenceStatus,
     Reminder,
     ReminderStatus,
-    TriggerRepeatPolicy,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,6 +98,15 @@ class NativeAutomationRuntime:
             roles.append("conditions")
         return tuple(roles)
 
+    def missing_count(self, reminder: Reminder) -> int:
+        """Count expected native roles without a matching live subscription."""
+        missing = 0
+        for role, configs in _native_subscriptions(reminder).items():
+            entry = self._trigger_entries.get((reminder.id, role))
+            if entry is None or entry.config_key != _config_key(configs):
+                missing += 1
+        return missing
+
     async def async_sync(self, reminders: Iterable[Reminder]) -> None:
         """Reconcile native trigger listeners and compiled condition checkers."""
         if self._unloaded:
@@ -111,15 +118,8 @@ class NativeAutomationRuntime:
             desired: dict[tuple[str, str], tuple[dict[str, Any], ...]] = {}
             conditions: dict[str, tuple[dict[str, Any], ...]] = {}
             for reminder in reminder_list:
-                if _native_activation_armed(reminder):
-                    desired[(reminder.id, "activation")] = reminder.activation_triggers
-                if (
-                    reminder.delivery_triggers
-                    and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
-                ):
-                    desired[(reminder.id, "delivery")] = reminder.delivery_triggers
-                if reminder.completion_triggers and _native_completion_armed(reminder):
-                    desired[(reminder.id, "completion")] = reminder.completion_triggers
+                for role, configs in _native_subscriptions(reminder).items():
+                    desired[(reminder.id, role)] = configs
                 if reminder.delivery_conditions:
                     conditions[reminder.id] = reminder.delivery_conditions
 
@@ -377,7 +377,7 @@ async def async_validate_native_triggers(
     hass: HomeAssistant, configs: Iterable[dict[str, Any]]
 ) -> list[ConfigType]:
     """Validate frontend-native trigger dictionaries through HA's own pipeline."""
-    raw = [dict(item) for item in configs]
+    raw = [deepcopy(item) for item in configs]
     base = cv.TRIGGER_SCHEMA(raw)
     return await trigger_helper.async_validate_trigger_config(hass, base)
 
@@ -386,7 +386,7 @@ async def async_validate_native_conditions(
     hass: HomeAssistant, configs: Iterable[dict[str, Any]]
 ) -> list[ConfigType]:
     """Validate frontend-native condition dictionaries through HA's own pipeline."""
-    raw = [dict(item) for item in configs]
+    raw = [deepcopy(item) for item in configs]
     base = cv.CONDITIONS_SCHEMA(raw)
     validated = await condition_helper.async_validate_conditions_config(hass, base)
     result: list[ConfigType] = []
@@ -399,37 +399,23 @@ async def async_validate_native_conditions(
     return result
 
 
-def _native_activation_armed(reminder: Reminder) -> bool:
-    return (
-        reminder.activation_type is ActivationType.TRIGGER
-        and bool(reminder.activation_triggers)
-        and not (
-            reminder.repeat_policy is TriggerRepeatPolicy.ONCE
-            and reminder.last_triggered_at is not None
-        )
-        and reminder.status
-        not in {
-            ReminderStatus.EXPIRED,
-            ReminderStatus.COMPLETED,
-            ReminderStatus.CANCELLED,
-            ReminderStatus.DELIVERED,
-            ReminderStatus.ACKNOWLEDGED,
-            ReminderStatus.FAILED,
-            ReminderStatus.DELIVERING,
-        }
-    )
+def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any], ...]]:
+    """Use identical role eligibility for listener reconciliation and diagnostics."""
+    roles = {}
+    if reminder.activation_triggers and reminder.activation_armed:
+        roles["activation"] = reminder.activation_triggers
+    if (
+        reminder.delivery_triggers
+        and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+    ):
+        roles["delivery"] = reminder.delivery_triggers
+    if reminder.completion_triggers and _native_completion_armed(reminder):
+        roles["completion"] = reminder.completion_triggers
+    return roles
 
 
 def _native_completion_armed(reminder: Reminder) -> bool:
-    return reminder.status in {
-        ReminderStatus.PENDING,
-        ReminderStatus.WAITING_FOR_CONTEXT,
-        ReminderStatus.DELIVERING,
-        ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
-    } or any(
-        item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-        for item in reminder.occurrence_history
-    )
+    return reminder.completion_armed
 
 
 def _config_key(configs: Iterable[dict[str, Any]]) -> tuple[str, ...]:

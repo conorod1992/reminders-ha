@@ -82,7 +82,8 @@ def test_panel_distinguishes_done_dismiss_and_external_actions() -> None:
     assert 'name="allow_manual_completion"' in panel_source
     assert 'this._action("Done", () => this._complete' in panel_source
     assert 'this._action("Dismiss", () => this._acknowledge' in panel_source
-    assert 'this._call("external_action"' in panel_source
+    assert 'this._runAction("external_action"' in panel_source
+    assert "await this._call(command, payload)" in panel_source
     assert "Keep reminding until dismissed" in panel_source
 
 

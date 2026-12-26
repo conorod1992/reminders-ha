@@ -340,7 +340,7 @@ class PersistentCleanupCoordinator:
 
         for reminder_id, new in new_reminders.items():
             previous_reminder = old_reminders.get(reminder_id)
-            if previous_reminder is None:
+            if previous_reminder is None or previous_reminder is new:
                 continue
             old_occurrences = {
                 item.id: item for item in previous_reminder.occurrence_history

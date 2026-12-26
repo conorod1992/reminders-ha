@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .const import SAVE_DELAY, STORAGE_KEY, STORAGE_MINOR_VERSION, STORAGE_VERSION
 from .models import (
@@ -17,6 +20,7 @@ from .models import (
     OccurrenceStatus,
     Reminder,
     ReminderStatus,
+    TriggerRepeatPolicy,
     UserPreferences,
 )
 
@@ -39,18 +43,39 @@ class DurableStore[T: Mapping[str, Any] | Sequence[Any]](Store[T]):
             await self._async_handle_write_data()
 
     async def _async_handle_write_data(self, *_args: Any) -> None:
+        # Consume this request before yielding. HA also consults _data on
+        # load and shutdown, so a failed or cancelled save must not stay
+        # pending or be picked up by a different writer.
+        self._async_cleanup_delay_listener()
+        self._async_cleanup_final_write_listener()
+        data, self._data = self._data, None
+        if data is not None and "data_func" in data:
+            # Capture the cooldown snapshot now. Only serialization and disk
+            # I/O belong on the worker, which may run after a later edit.
+            data["data"] = data.pop("data_func")()
         async with self._write_lock:
-            self._manager.async_invalidate(self.key)
-            self._async_cleanup_delay_listener()
-            self._async_cleanup_final_write_listener()
-            data = self._data
             if data is None:
                 return
+            self._manager.async_invalidate(self.key)
             if self._read_only:
                 raise HomeAssistantError("Reminders storage is read-only")
-            await self._async_write_data(data)
-            if self._data is data:
-                self._data = None
+            # Cancellation cannot stop a file replacement already submitted
+            # to HA's executor. Keep the lock until the worker has finished,
+            # even if the caller is cancelled more than once.
+            writer = asyncio.create_task(self._async_write_data(data))
+            interrupted = False
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError:
+                    interrupted = True
+            writer.result()
+            if interrupted and (caller := asyncio.current_task()) is not None:
+                # The write succeeded. Let the owner commit its in-memory
+                # snapshot synchronously, then deliver the same cancellation
+                # at the next suspension without increasing its cancel count.
+                caller.uncancel()
+                caller.cancel()
 
 
 class ReminderStore(DurableStore[StoredData]):
@@ -64,6 +89,7 @@ class ReminderStore(DurableStore[StoredData]):
             STORAGE_KEY,
             minor_version=STORAGE_MINOR_VERSION,
             atomic_writes=True,
+            serialize_in_event_loop=False,
         )
         self._last_requested_data: StoredData | None = None
 
@@ -90,6 +116,10 @@ class ReminderStore(DurableStore[StoredData]):
         """Return the most recent state for a delayed write."""
         assert self._last_requested_data is not None
         return self._last_requested_data
+
+    async def async_flush(self) -> None:
+        """Drain scheduled and already-running writes before an entry reload."""
+        await self._async_handle_write_data()
 
     async def _async_migrate_func(
         self, old_major_version: int, old_minor_version: int, old_data: Any
@@ -269,6 +299,7 @@ def deserialize_storage(
             reminder = Reminder.from_dict(raw)
             if reminder.id != reminder_id:
                 raise ValueError("Reminder ID does not match storage key")
+            reminder = _repair_lifecycle_state(reminder)
             interrupted_delivery = reminder.status is ReminderStatus.DELIVERING
             recovered_history = tuple(
                 _recover_occurrence_state(reminder, occurrence)
@@ -303,6 +334,9 @@ def deserialize_storage(
                     reminder = reminder.updated(status=ReminderStatus.PENDING)
             if reminder.recurrence and reminder.scheduled_due is None:
                 reminder = reminder.updated(scheduled_due=reminder.due)
+            if reminder.paused and reminder.status is ReminderStatus.PENDING:
+                # Older snooze requests could leave a paused series pending.
+                reminder = reminder.updated(status=ReminderStatus.PAUSED, due=None)
             reminders[reminder_id] = reminder
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as err:
             _LOGGER.error("Skipping malformed stored reminder %s: %s", reminder_id, err)
@@ -318,10 +352,92 @@ def deserialize_storage(
     return reminders, users
 
 
+def _repair_lifecycle_state(reminder: Reminder) -> Reminder:
+    """Reconcile states written by earlier rule edits and final dismissals."""
+    if (
+        reminder.activation_type is ActivationType.TRIGGER
+        and reminder.repeat_policy is TriggerRepeatPolicy.ONCE
+        and reminder.status is ReminderStatus.WAITING_FOR_TRIGGER
+        and reminder.current_occurrence_id is None
+        and reminder.last_triggered_at is not None
+    ):
+        return reminder.updated(last_triggered_at=None)
+    if reminder.activation_type is not ActivationType.TIME or reminder.paused:
+        return reminder
+    active = next(
+        (
+            item
+            for item in reversed(reminder.occurrence_history)
+            if item.id == reminder.current_occurrence_id
+        ),
+        None,
+    )
+    if active is None:
+        return reminder
+    if (
+        reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+        and active.status is OccurrenceStatus.WAITING_FOR_CONTEXT
+        and not reminder.delivery_triggers
+        and reminder.deliver_when is None
+        and (active.expires_at is None or active.expires_at > dt_util.utcnow())
+    ):
+        # A listener was removed without re-queuing the scheduled occurrence.
+        # Expired waits must instead reach the normal expiry processor.
+        return reminder.updated(status=ReminderStatus.PENDING, due=active.due)
+    if (
+        reminder.recurrence is not None
+        and reminder.last_occurrence_due == active.scheduled_due
+        and reminder.status
+        in {
+            ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+            ReminderStatus.ACKNOWLEDGED,
+            ReminderStatus.DELIVERED,
+        }
+        and active.status
+        in {
+            OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
+            OccurrenceStatus.COMPLETED,
+            OccurrenceStatus.ACKNOWLEDGED,
+        }
+        and reminder.status.value != active.status.value
+    ):
+        status = ReminderStatus(active.status.value)
+        return reminder.updated(status=status, last_occurrence_status=status)
+    return reminder
+
+
 def _recover_occurrence_state(reminder: Reminder, occurrence: Occurrence) -> Occurrence:
     """Recover interrupted work and stale context waits from durable history."""
+    if (
+        occurrence.next_escalation_at is not None
+        and not occurrence.can_escalate(reminder.escalation)
+        and not any(item.in_flight for item in occurrence.escalation_history)
+    ):
+        occurrence = occurrence.updated(next_escalation_at=None)
     if occurrence.status is OccurrenceStatus.DELIVERING:
-        return occurrence.updated(status=OccurrenceStatus.SCHEDULED)
+        # A committed first delivery already passed its event and condition
+        # gates. Preserve the release even if another write precedes retry.
+        return occurrence.updated(
+            status=OccurrenceStatus.SCHEDULED,
+            retry_delivery=(
+                reminder.status is ReminderStatus.DELIVERING
+                and reminder.current_occurrence_id == occurrence.id
+            ),
+        )
+    if (
+        occurrence.status is OccurrenceStatus.WAITING_FOR_CONTEXT
+        and occurrence.id == reminder.current_occurrence_id
+        and reminder.status is ReminderStatus.PENDING
+        and reminder.due is not None
+    ):
+        # A combined due/expiry edit used to restore the previous wait.
+        return occurrence.updated(
+            status=OccurrenceStatus.SCHEDULED,
+            due=reminder.due,
+            scheduled_due=reminder.scheduled_due or reminder.due,
+            context_eligible_at=None,
+            expires_at=None,
+        )
     if (
         occurrence.status is OccurrenceStatus.WAITING_FOR_CONTEXT
         and occurrence.id != reminder.current_occurrence_id
@@ -366,11 +482,64 @@ def _recover_interrupted_escalation(occurrence: Any) -> Any:
     )
     retry_at = min(attempt.attempted_at for attempt in in_flight)
     return occurrence.updated(
+        # The budget counts only attempts under the current policy. An older
+        # policy may have finished several attempts, or changed during a send.
         escalation_attempt_count=max(
-            (attempt.number for attempt in completed), default=0
+            occurrence.escalation_attempt_count - len(in_flight), 0
         ),
         escalation_history=completed,
-        next_escalation_at=retry_at,
+        next_escalation_at=retry_at
+        if occurrence.escalation_attempt_count
+        else occurrence.next_escalation_at,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StorageSnapshot:
+    """Pair a committed storage document with its immutable source records."""
+
+    sources: dict[str, Reminder]
+    data: StoredData
+
+
+def prepare_storage(
+    reminders: dict[str, Reminder],
+    users: dict[str, UserPreferences],
+    previous: StorageSnapshot | None,
+) -> StorageSnapshot:
+    """Build a new document without modifying anything held by an earlier save."""
+    if previous is None:
+        return StorageSnapshot(dict(reminders), serialize_storage(reminders, users))
+    records: dict[str, dict[str, Any]] = {}
+    for key, reminder in reminders.items():
+        old = previous.sources.get(key)
+        if old is None:
+            records[key] = reminder.to_dict()
+            continue
+        stored = previous.data["reminders"][key]
+        if reminder is old:
+            records[key] = stored
+            continue
+        # An edit usually changes zero or one rows of a long series. A reused
+        # occurrence ID alone is insufficient because its state can change.
+        rows = {
+            id(item): row
+            for item, row in zip(
+                old.occurrence_history, stored["occurrence_history"], strict=True
+            )
+        }
+        record = reminder.updated(occurrence_history=()).to_dict()
+        record["occurrence_history"] = [
+            rows[id(item)] if id(item) in rows else item.to_dict()
+            for item in reminder.occurrence_history
+        ]
+        records[key] = record
+    return StorageSnapshot(
+        dict(reminders),
+        {
+            "reminders": records,
+            "users": {key: user.to_dict() for key, user in users.items()},
+        },
     )
 
 
@@ -398,7 +567,7 @@ def _is_cooldown_counter_only_update(
     changed = False
     for reminder_id, before in before_reminders.items():
         after = after_reminders[reminder_id]
-        if before == after:
+        if before is after or before == after:
             continue
         if not isinstance(before, dict) or not isinstance(after, dict):
             return False
