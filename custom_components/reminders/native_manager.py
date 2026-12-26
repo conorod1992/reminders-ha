@@ -659,6 +659,7 @@ class NativeReminderManager(ReminderManager):
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
             self._reschedule(force=True)
+        await self._trigger_registry.async_sync(self._reminders.values())
         self._notify_changed({current.user_id})
         self._fire_lifecycle_event(
             updated, "automatically_completed", occurrence_id=completed.id

@@ -258,3 +258,151 @@ async def test_due_trigger_boundaries_cannot_disappear_during_an_unrelated_edit(
         await env.tick(minute * MIN)
         assert (await manager.async_get(task.id)).status is status
     assert manager.scheduled_for == other.due
+
+
+@pytest.mark.parametrize("repeat", [EVERY, TriggerRepeatPolicy.ONCE])
+async def test_completion_remains_armed_during_triggered_notification_snooze(
+    env, repeat
+):
+    manager = env.manager
+    task = await manager.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=repeat,
+        acknowledgement_policy=REQUIRED,
+        complete_when={"type": "named", "trigger_id": "done"},
+    )
+    await manager.async_fire_named_trigger("job", user_id="u1")
+    delivered = await manager.async_get(task.id)
+    snoozed = await manager.async_snooze_occurrence(
+        task.id, delivered.current_occurrence_id, duration=MIN
+    )
+    result = await manager.async_fire_named_trigger("done", user_id="u1")
+    assert result["activated"] == 1
+    assert native_automation._native_completion_armed(snoozed)
+    current = await manager.async_get(task.id)
+    assert current.snoozed_until is current.due is None
+    assert current.occurrence_history[-1].status is OccurrenceStatus.COMPLETED
+    assert not native_automation._native_completion_armed(current)
+    await env.tick(MIN)
+    assert len(env.dispatcher.calls) == 1
+    assert (await manager.async_fire_named_trigger("done", user_id="u1"))[
+        "matched"
+    ] == 0
+
+
+async def test_completion_of_last_outstanding_snooze_after_new_date_was_completed(env):
+    manager = env.manager
+    task = await manager.async_create(
+        user_id="u1",
+        title="Parcel",
+        due=START,
+        acknowledgement_policy=REQUIRED,
+        allow_manual_completion=True,
+        complete_when={"type": "named", "trigger_id": "done"},
+    )
+    other = await manager.async_update(task.id, due=START + 5 * MIN)
+    await manager.async_complete(task.id, occurrence_id=other.current_occurrence_id)
+    older = await manager.async_snooze_occurrence(
+        task.id, task.current_occurrence_id, duration=MIN
+    )
+    result = await manager.async_fire_named_trigger("done", user_id="u1")
+    assert result["activated"] == 1
+    assert native_automation._native_completion_armed(older)
+    await env.tick(MIN)
+    assert len(env.dispatcher.calls) == 1
+    current = await manager.async_get(task.id)
+    assert [row.status for row in current.occurrence_history] == [
+        OccurrenceStatus.COMPLETED,
+        OccurrenceStatus.COMPLETED,
+    ]
+
+
+@pytest.mark.parametrize("snooze_current", [False, True])
+async def test_dismissing_older_trigger_retry_leaves_current_delivery_in_place(
+    env, snooze_current
+):
+    manager = env.manager
+    first = await manager.async_create(
+        user_id="u1", title="Parcel", due=START, acknowledgement_policy=REQUIRED
+    )
+    await manager.async_update(
+        first.id,
+        activation_type=ActivationType.TRIGGER,
+        trigger=NAMED,
+        repeat_policy=TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT,
+    )
+    await manager.async_snooze_occurrence(
+        first.id, first.current_occurrence_id, duration=MIN
+    )
+    assert (await manager.async_fire_named_trigger("job", user_id="u1"))[
+        "activated"
+    ] == 1
+    active = await manager.async_get(first.id)
+    if snooze_current:
+        active = await manager.async_snooze_occurrence(
+            first.id, active.current_occurrence_id, duration=3 * MIN
+        )
+    await env.tick(MIN)
+    await manager.async_acknowledge(first.id, occurrence_id=first.current_occurrence_id)
+    after = await manager.async_get(first.id)
+    assert after.current_occurrence_id == active.current_occurrence_id
+    assert after.status == active.status
+    assert manager.scheduled_for == active.due
+    await env.tick(3 * MIN)
+    assert len(env.dispatcher.calls) == (4 if snooze_current else 3)
+
+
+async def test_expiry_stops_older_snooze_while_newer_delivery_awaits_dismissal(env):
+    manager = env.manager
+    task = await manager.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=EVERY,
+        acknowledgement_policy=REQUIRED,
+        expires_at=START + 2 * MIN,
+    )
+    await manager.async_fire_named_trigger("job", user_id="u1")
+    older = (await manager.async_get(task.id)).current_occurrence_id
+    await manager.async_update(
+        task.id, repeat_policy=TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT
+    )
+    await manager.async_snooze_occurrence(task.id, older, duration=3 * MIN)
+    await manager.async_fire_named_trigger("job", user_id="u1")
+    current = await manager.async_get(task.id)
+    assert current.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
+    assert manager.scheduled_for == START + 2 * MIN
+    await env.tick(2 * MIN)
+    assert manager.scheduled_for is None
+    await env.tick(3 * MIN)
+    after = await manager.async_get(task.id)
+    assert after.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
+    assert after.current_occurrence_id == current.current_occurrence_id
+    assert after.occurrence_history[0].status is OccurrenceStatus.EXPIRED
+    assert len(env.dispatcher.calls) == 2
+
+
+async def test_preexisting_expired_trigger_snooze_is_retired_at_startup(env):
+    manager = env.manager
+    task = await manager.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=EVERY,
+        acknowledgement_policy=REQUIRED,
+        expires_at=START + MIN,
+    )
+    await manager.async_fire_named_trigger("job", user_id="u1")
+    row_id = (await manager.async_get(task.id)).current_occurrence_id
+    await manager.async_snooze_occurrence(task.id, row_id, duration=4 * MIN)
+    # Older stores marked only the parent expired, leaving its snooze live.
+    manager._store.data["reminders"][task.id]["status"] = "expired"
+    manager._reminders, manager._users = deserialize_storage(manager._store.data)
+    await env.tick(2 * MIN)
+    current = await manager.async_get(task.id)
+    assert current.status is ReminderStatus.EXPIRED
+    assert current.occurrence_history[-1].status is OccurrenceStatus.EXPIRED
+    assert current.due is current.snoozed_until is manager.scheduled_for is None
+    assert len(env.dispatcher.calls) == 1

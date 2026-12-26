@@ -1580,7 +1580,8 @@ class ReminderManager:
                 status = reminder.status
                 current_occurrence_id = reminder.current_occurrence_id
                 if (
-                    reminder.activation_type is ActivationType.TRIGGER
+                    acknowledged.id == current_occurrence_id
+                    and reminder.activation_type is ActivationType.TRIGGER
                     and reminder.repeat_policy
                     is TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT
                 ):
@@ -3931,7 +3932,7 @@ def _validate_expiry_window(value: int | None) -> int | None:
     return seconds
 
 
-def _can_expire_trigger(reminder: Reminder) -> bool:
+def _can_expire_activation(reminder: Reminder) -> bool:
     """Expiry ends future activation, without cancelling a released delivery."""
     return reminder.status not in {
         ReminderStatus.EXPIRED,
@@ -3944,6 +3945,14 @@ def _can_expire_trigger(reminder: Reminder) -> bool:
     } and not _retrying_delivery(reminder)
 
 
+def _can_expire_trigger(reminder: Reminder) -> bool:
+    """An older snooze can expire independently of the current delivery."""
+    return _can_expire_activation(reminder) or any(
+        item.status is OccurrenceStatus.SCHEDULED and not item.retry_delivery
+        for item in reminder.occurrence_history
+    )
+
+
 def _expire_trigger(reminder: Reminder, now: datetime) -> Reminder:
     """Retire outstanding snoozes and activation waits at the trigger boundary."""
     history = tuple(
@@ -3952,10 +3961,15 @@ def _expire_trigger(reminder: Reminder, now: datetime) -> Reminder:
             completed_at=now,
             completion_reason="trigger_expired",
         )
-        if item.status is OccurrenceStatus.SCHEDULED
+        if item.status is OccurrenceStatus.SCHEDULED and not item.retry_delivery
         else item
         for item in reminder.occurrence_history
     )
+    if (
+        not _can_expire_activation(reminder)
+        and reminder.status is not ReminderStatus.EXPIRED
+    ):
+        return reminder.updated(occurrence_history=history, updated_at=now)
     return _replace_trigger_duration_wait(reminder, "activation", None).updated(
         status=ReminderStatus.EXPIRED,
         occurrence_history=history,
@@ -4426,16 +4440,17 @@ def _resolve_automatic_occurrence(
         return current.updated(occurrence_history=tuple(history), updated_at=now)
     if current.recurrence is not None:
         return _resolve_series_occurrence(current, history, completed, now)
-    if (
-        current.activation_type is ActivationType.TRIGGER
-        and current.repeat_policy is not TriggerRepeatPolicy.ONCE
-    ):
+    if current.activation_type is ActivationType.TRIGGER:
+        repeat = current.repeat_policy is not TriggerRepeatPolicy.ONCE
         return current.updated(
             status=_trigger_waiting_status(
                 now, current.available_from, current.expires_at
-            ),
-            current_occurrence_id=None,
+            )
+            if repeat
+            else ReminderStatus.COMPLETED,
+            current_occurrence_id=None if repeat else completed.id,
             due=None,
+            scheduled_due=None,
             snoozed_until=None,
             occurrence_history=tuple(history),
             updated_at=now,

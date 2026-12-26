@@ -583,6 +583,25 @@ class Reminder:
         )
 
     @property
+    def completion_armed(self) -> bool:
+        """A snoozed notification is still actionable after its parent moves on."""
+        return self.status in {
+            ReminderStatus.PENDING,
+            ReminderStatus.WAITING_FOR_CONTEXT,
+            ReminderStatus.DELIVERING,
+            ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+        } or any(
+            item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+            or (
+                not self.paused
+                and item.snoozed
+                and item.status
+                in {OccurrenceStatus.SCHEDULED, OccurrenceStatus.DELIVERING}
+            )
+            for item in self.occurrence_history
+        )
+
+    @property
     def activation_armed(self) -> bool:
         """Use the same eligibility for listeners and already queued events."""
         return (

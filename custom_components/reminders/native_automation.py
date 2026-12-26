@@ -17,7 +17,6 @@ from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.typing import ConfigType
 
 from .models import (
-    OccurrenceStatus,
     Reminder,
     ReminderStatus,
 )
@@ -416,15 +415,7 @@ def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any],
 
 
 def _native_completion_armed(reminder: Reminder) -> bool:
-    return reminder.status in {
-        ReminderStatus.PENDING,
-        ReminderStatus.WAITING_FOR_CONTEXT,
-        ReminderStatus.DELIVERING,
-        ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
-    } or any(
-        item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-        for item in reminder.occurrence_history
-    )
+    return reminder.completion_armed
 
 
 def _config_key(configs: Iterable[dict[str, Any]]) -> tuple[str, ...]:
