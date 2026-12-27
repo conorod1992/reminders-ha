@@ -32,6 +32,7 @@ from .const import (
 from .delivery import DeliveryDispatcher, DeliveryResult
 from .history import finished_cleanup_at, history_page, one_time_schedule, prune_history
 from .models import (
+    COMPLETION_WINDOW,
     AcknowledgementPolicy,
     ActivationType,
     DeliveryPolicy,
@@ -3694,7 +3695,10 @@ class ReminderManager:
     def _timer_deadlines(self) -> list[datetime]:
         """Collect actionable work, excluding already claimed or reserved jobs."""
         candidates = list(self._delivery_deadlines(for_timer=True))
+        now = dt_util.utcnow()
         for reminder in self._reminders.values():
+            if (until := reminder.completion_deadline) is not None and until > now:
+                candidates.append(until)
             if deadline := finished_cleanup_at(
                 reminder, self._users.get(reminder.user_id)
             ):
@@ -3815,6 +3819,8 @@ class ReminderManager:
                         # Keep independent sends and other pending writes moving.
                         failure = err
             await self._async_process_due(effective_now)
+            # A final completion window can close without a state write.
+            await self._trigger_registry.async_sync(self._reminders.values())
             if failure is not None:
                 raise failure
         except (Exception, asyncio.CancelledError) as err:
@@ -5003,14 +5009,11 @@ def _snooze_target(reminder: Reminder) -> Occurrence | None:
     return None
 
 
-_COMPLETION_WINDOW = timedelta(hours=1)
-
-
 def _recently_resolved(reminder: Reminder, now: datetime) -> bool:
     return any(
         item.status in {OccurrenceStatus.COMPLETED, OccurrenceStatus.ACKNOWLEDGED}
         and stamp is not None
-        and now - _COMPLETION_WINDOW <= stamp <= now
+        and now - COMPLETION_WINDOW <= stamp <= now
         for item in reminder.occurrence_history
         for stamp in (item.completed_at or item.acknowledged_at,)
     )
@@ -5041,33 +5044,39 @@ def _automatic_completion_occurrence(reminder: Reminder) -> Occurrence | None:
     if older_awaiting:
         return min(older_awaiting, key=_completion_order)
     active = _find_occurrence(reminder, reminder.current_occurrence_id)
-    if active and active.status is OccurrenceStatus.DELIVERED:
-        return None
-    if (
-        reminder.recurrence
-        and active
-        and active.status is OccurrenceStatus.SCHEDULED
-        and not active.snoozed
-        and not active.quiet_hold
-    ):
-        now = dt_util.utcnow()
-        recent = next(
-            (
-                row
-                for row in reversed(reminder.occurrence_history)
-                if row.scheduled_due == reminder.last_occurrence_due
-            ),
-            None,
+    if active and (
+        active.status
+        in {
+            OccurrenceStatus.DELIVERING,
+            OccurrenceStatus.WAITING_FOR_CONTEXT,
+            OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
+        }
+        or (
+            active.status is OccurrenceStatus.SCHEDULED
+            and (active.snoozed or active.quiet_hold)
         )
+    ):
+        return active
+    if reminder.recurrence:
+        now = dt_util.utcnow()
+        recent = reminder.latest_passive_delivery
         if (
             recent
-            and recent.status is OccurrenceStatus.DELIVERED
             and recent.delivered_at
-            and now - recent.delivered_at <= _COMPLETION_WINDOW
+            and timedelta(0) <= now - recent.delivered_at < COMPLETION_WINDOW
         ):
             return recent
-        if active.due > now + _COMPLETION_WINDOW or _recently_resolved(reminder, now):
+        if (
+            active
+            and active.status is OccurrenceStatus.SCHEDULED
+            and (
+                active.due > now + COMPLETION_WINDOW
+                or _recently_resolved(reminder, now)
+            )
+        ):
             return None
+    if active and active.status is OccurrenceStatus.DELIVERED:
+        return None
     return active
 
 

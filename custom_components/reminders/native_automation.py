@@ -15,6 +15,7 @@ from homeassistant.helpers import condition as condition_helper
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 
 from .models import (
     Reminder,
@@ -438,7 +439,7 @@ def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any],
 
 
 def _native_completion_armed(reminder: Reminder) -> bool:
-    return reminder.completion_armed
+    return reminder.completion_armed(dt_util.utcnow())
 
 
 def _config_key(configs: Iterable[dict[str, Any]]) -> tuple[str, ...]:

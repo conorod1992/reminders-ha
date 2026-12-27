@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from typing import Any, Self
 
 from .recurrence import RecurrenceRule
 from .triggers.models import TriggerDefinition
+
+COMPLETION_WINDOW = timedelta(hours=1)
 
 
 class ActivationType(StrEnum):
@@ -657,9 +659,46 @@ class Reminder:
         )
 
     @property
-    def completion_armed(self) -> bool:
+    def latest_passive_delivery(self) -> Occurrence | None:
+        """Use actual send order. A historical snooze can arrive days later."""
+        if self.recurrence is None or self.paused:
+            return None
+        latest = max(
+            (item for item in reversed(self.occurrence_history) if item.delivered_at),
+            key=lambda item: item.delivered_at or item.due,
+            default=None,
+        )
+        # Never fall back to another date after resolving the latest delivery.
+        if latest is not None and latest.status is OccurrenceStatus.DELIVERED:
+            return latest
+        return None
+
+    @property
+    def completion_deadline(self) -> datetime | None:
+        """When a finished series can release its last completion listener."""
+        if (
+            self.recurrence is None
+            or not (self.complete_when or self.completion_triggers)
+            or self.status
+            in {
+                ReminderStatus.PENDING,
+                ReminderStatus.DELIVERING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+                ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+            }
+        ):
+            return None
+        latest = self.latest_passive_delivery
+        if latest is None or latest.delivered_at is None:
+            return None
+        try:
+            return latest.delivered_at + COMPLETION_WINDOW
+        except OverflowError:
+            return None
+
+    def completion_armed(self, now: datetime) -> bool:
         """A snoozed notification is still actionable after its parent moves on."""
-        return self.status in {
+        if self.status in {
             ReminderStatus.PENDING,
             ReminderStatus.WAITING_FOR_CONTEXT,
             ReminderStatus.DELIVERING,
@@ -673,7 +712,10 @@ class Reminder:
                 in {OccurrenceStatus.SCHEDULED, OccurrenceStatus.DELIVERING}
             )
             for item in self.occurrence_history
-        )
+        ):
+            return True
+        deadline = self.completion_deadline
+        return deadline is not None and now < deadline
 
     @property
     def activation_armed(self) -> bool:

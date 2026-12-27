@@ -452,7 +452,7 @@ Example:
 
 Before delivery, automatic completion cancels that occurrence.
 
-For repeating reminders, **Complete when** can complete the next scheduled occurrence up to one hour early. During the hour after a delivery, it can record that task as completed even without required dismissal. An outstanding dismissal or snoozed retry can still be resolved later. A repeated event immediately after completing or dismissing a task cannot complete the next scheduled date.
+For repeating reminders, **Complete when** can complete the next scheduled occurrence up to one hour early. During the hour after a delivery, it can record that task as completed even without required dismissal. This includes the final date of a series. A late snooze counts from when it actually arrived. An outstanding dismissal or snoozed retry can still be resolved later. A repeated event immediately after completing or dismissing a task cannot complete the next scheduled date.
 
 **Complete when** stays active for a snoozed notification, including when a newer date has already been completed. Resolving the older notification leaves the newer date alone.
 

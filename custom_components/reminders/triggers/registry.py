@@ -13,6 +13,7 @@ from typing import Any
 from homeassistant.components.zone import in_zone
 from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.util import dt as dt_util
 
 from ..models import (
     Reminder,
@@ -426,7 +427,9 @@ def _subscriptions(reminder: Reminder) -> list[tuple[str, TriggerDefinition]]:
         and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
     ):
         result.append((f"{reminder.id}::deliver_when", reminder.deliver_when))
-    if reminder.complete_when is not None and reminder.completion_armed:
+    if reminder.complete_when is not None and reminder.completion_armed(
+        dt_util.utcnow()
+    ):
         result.append((f"{reminder.id}::complete_when", reminder.complete_when))
     return result
 

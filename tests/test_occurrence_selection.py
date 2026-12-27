@@ -2,12 +2,13 @@
 
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import Event, State
 
-from custom_components.reminders import conversation, services
+from custom_components.reminders import conversation, native_automation, services
+from custom_components.reminders.interop_manager import InteropReminderManager
 from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.models import (
     OccurrenceStatus,
@@ -309,3 +310,97 @@ async def test_public_actions_use_the_same_schedule_and_occurrence(env, voice):
         "update", repeat_schedule=False, due=(START + 2 * DAY).isoformat()
     )
     assert single.due == START + 2 * DAY and single.recurrence is None
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_last_passive_series_delivery_keeps_only_its_completion_window(env, late):
+    """The last date has no future placeholder to keep its listener active."""
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Last dose", recurrence=daily(2), complete_when=NAMED
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    last = await m.async_get(task.id)
+    assert last.status is ReminderStatus.DELIVERED
+    assert m.summary() == (None, 0)
+    if late:
+        assert m.scheduled_for is not None
+        await env.tick(m.scheduled_for - START)
+        assert not m._trigger_registry.named_references("job")
+        assert m.scheduled_for is None
+        assert (await m.async_fire_named_trigger("job", user_id="u1"))["matched"] == 0
+        assert await m.async_get(task.id) == last
+        return
+    env.clock.now += 30 * MIN
+    await m.async_fire_named_trigger("job", user_id="u1")
+    resolved = await m.async_get(task.id)
+    assert resolved.status is ReminderStatus.COMPLETED
+    assert resolved.occurrence_history[-1].status is OccurrenceStatus.COMPLETED
+    assert resolved.occurrence_history[0].status is OccurrenceStatus.DELIVERED
+    assert not m._trigger_registry.named_references("job")
+    assert m.scheduled_for is None
+
+
+async def test_completion_tracks_actual_snooze_delivery_after_another_date(env):
+    """A late retry can be the most recent send even after a newer scheduled date."""
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Dose", recurrence=daily(), complete_when=NAMED
+    )
+    await env.tick(MIN)
+    await m.async_snooze(task.id, duration=DAY + 10 * MIN)
+    await env.tick(DAY + MIN)
+    await env.tick(DAY + 11 * MIN)
+    await m.async_fire_named_trigger("job", user_id="u1")
+    resolved = await m.async_get(task.id)
+    assert resolved.occurrence_history[0].status is OccurrenceStatus.COMPLETED
+    assert resolved.occurrence_history[1].status is OccurrenceStatus.DELIVERED
+    assert resolved.due == START + 2 * DAY + MIN
+    await m.async_fire_named_trigger("job", user_id="u1")
+    assert await m.async_get(task.id) == resolved
+
+
+@pytest.mark.parametrize("late", [True, False])
+async def test_native_final_listener_survives_reload_then_detaches(
+    env, monkeypatch, late
+):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Last dose", recurrence=daily(2)
+    )
+    unsubscribe = Mock()
+    initialise = AsyncMock(return_value=unsubscribe)
+    monkeypatch.setattr(
+        native_automation, "async_validate_native_triggers", AsyncMock()
+    )
+    monkeypatch.setattr(
+        native_automation.trigger_helper, "async_initialize_triggers", initialise
+    )
+    await m.async_set_native_rules(
+        task.id, completion_triggers=[{"trigger": "event", "event_type": "taken"}]
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    await m.async_unload()
+    env.clock.now += 30 * MIN
+    restored = InteropReminderManager(m._hass, m._store, env.dispatcher)
+    await restored.async_load()
+    try:
+        assert restored.native_trigger_listener_count == 1
+        assert restored.scheduled_for == START + DAY + 61 * MIN
+        assert restored.summary() == (None, 0)
+        callback = initialise.await_args.args[2]
+        if late:
+            env.clock.now += 30 * MIN
+            await restored._async_timer_fired(env.clock.now)
+        await callback({})
+        status = (await restored.async_get(task.id)).status
+        assert status is (
+            ReminderStatus.DELIVERED if late else ReminderStatus.COMPLETED
+        )
+        assert not restored.native_trigger_listener_count
+        assert restored.scheduled_for is None
+        assert len(env.dispatcher.calls) == 2
+    finally:
+        await restored.async_unload()
