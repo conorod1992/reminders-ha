@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_components.reminders.interop_manager import InteropReminderManager
 from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.models import (
     DeliveryPolicy,
@@ -575,3 +576,107 @@ async def test_interrupted_named_claim_rechecks_without_another_event(
     assert current.status is ReminderStatus.COMPLETED
     assert current.occurrence_history[0].status is OccurrenceStatus.DELIVERED
     assert manager.scheduled_for is None
+
+
+@pytest.mark.parametrize("kind", ["timed", "named", "repeat", "historical"])
+async def test_reload_during_provider_call_does_not_repeat_send(env, monkeypatch, kind):
+    """A graceful reload must not recover a claim already accepted by a provider."""
+    manager = env.manager
+    options = dict(
+        user_id="u1",
+        title="Parcel",
+        acknowledgement_policy=REQUIRED,
+        escalation=EscalationPolicy(1, 5, 3),
+    )
+    if kind == "named":
+        task = await manager.async_create_triggered(
+            **options, trigger={"type": "named", "trigger_id": "job"}
+        )
+    elif kind == "historical":
+        task = await manager.async_create_recurring(**options, recurrence=daily())
+    else:
+        task = await manager.async_create(**options, due=START + MIN)
+    if kind in {"repeat", "historical"}:
+        await env.tick(MIN)
+        if kind == "historical":
+            await manager.async_snooze_occurrence(
+                task.id, task.current_occurrence_id, duration=MIN
+            )
+    prior = len(env.dispatcher.calls)
+    accepted, release = asyncio.Event(), asyncio.Event()
+    real_send = env.dispatcher.async_deliver
+
+    async def slow_send(*args):
+        result = await real_send(*args)
+        accepted.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(env.dispatcher, "async_deliver", slow_send)
+    restored = InteropReminderManager(manager._hass, manager._store, env.dispatcher)
+
+    async def reload_entry():
+        await manager.async_unload()
+        await restored.async_load()
+
+    async with asyncio.timeout(5):
+        original = asyncio.create_task(
+            manager.async_fire_named_trigger("job", user_id="u1")
+            if kind == "named"
+            else env.tick((prior + 1) * MIN)
+        )
+        await accepted.wait()
+        reload = asyncio.create_task(reload_entry())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(original, reload)
+    try:
+        assert len(env.dispatcher.calls) == prior + 1
+        row = (await restored.async_get(task.id)).occurrence_history[0]
+        assert row.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        assert row.escalation_attempt_count == int(kind == "repeat")
+        assert restored.scheduled_for is not None
+        assert manager.scheduled_for is None
+    finally:
+        await restored.async_unload()
+
+
+async def test_reload_drains_only_active_calls_and_recovers_queued_claims(
+    env, monkeypatch
+):
+    """Four active sends finish and the next manager owns the unsent claims."""
+    manager = env.manager
+    tasks = [
+        await manager.async_create(user_id="u1", title=str(i), due=START + MIN)
+        for i in range(6)
+    ]
+    full, release = asyncio.Event(), asyncio.Event()
+    real_send = env.dispatcher.async_deliver
+
+    async def slow_send(*args):
+        result = await real_send(*args)
+        if len(env.dispatcher.calls) == 4:
+            full.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(env.dispatcher, "async_deliver", slow_send)
+    async with asyncio.timeout(5):
+        original = asyncio.create_task(env.tick(MIN))
+        await full.wait()
+        unload = asyncio.create_task(manager.async_unload())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(original, unload)
+
+    assert len(env.dispatcher.calls) == 4
+    restored = InteropReminderManager(manager._hass, manager._store, env.dispatcher)
+    await restored.async_load()
+    try:
+        assert sorted(r.id for r, _ in env.dispatcher.calls) == sorted(
+            t.id for t in tasks
+        )
+        assert restored.scheduled_for is None
+        assert manager.scheduled_for is None
+    finally:
+        await restored.async_unload()

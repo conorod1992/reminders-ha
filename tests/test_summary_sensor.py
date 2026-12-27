@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from homeassistant.components.sensor import SensorDeviceClass
 
 from custom_components.reminders.models import EscalationPolicy
@@ -106,3 +107,36 @@ async def test_attention_count_updates_on_native_failure_and_recovery(env):
     m._native_runtime._record_trigger_failure(ref, ("config",))
     m._native_runtime._clear_trigger_failure(ref)
     assert snapshots == [(START + DAY, 1), (START + DAY, 0)]
+
+
+@pytest.mark.parametrize("kind", ["follow_up", "snooze", "quiet_hold"])
+async def test_live_sensor_reports_new_deadline_before_retry_worker_exits(env, kind):
+    """The subscription runs while the previous deadline is still reserved."""
+    m = env.manager
+    changes = []
+    m.async_subscribe(lambda _: changes.append(m.summary()))
+    task = await m.async_create_recurring(
+        user_id="u1",
+        title="Repeat",
+        recurrence=daily(),
+        acknowledgement_policy=REQUIRED,
+        escalation=EscalationPolicy(5, 5, 2),
+    )
+    await env.tick(MIN)
+    if kind == "snooze":
+        await m.async_snooze(task.id, duration=5 * MIN)
+    if kind == "quiet_hold":
+        await m.async_set_user_preferences(
+            "u1",
+            quiet_hours_enabled=True,
+            quiet_hours_hold=True,
+            quiet_hours_start="09:02",
+            quiet_hours_end="09:30",
+            quiet_hours_channels=("persistent_notification",),
+            quiet_hours_fallback_channels=(),
+        )
+    changes.clear()
+    await env.tick(6 * MIN)
+    expected = START + (30 if kind == "quiet_hold" else 11) * MIN
+    assert m.scheduled_for == expected
+    assert changes[-1] == m.summary() == (expected, 1)

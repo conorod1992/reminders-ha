@@ -8,6 +8,7 @@ import re
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache, partial
@@ -123,6 +124,8 @@ class ReminderManager:
         self._scheduler_retry_at: datetime | None = None
         self._scheduler_failures = 0
         self._pending_results: set[_DeliveryOutcome] = set()
+        self._draining = False
+        self._active_deliveries: set[asyncio.Future[None]] = set()
         self._unsent_claims: set[tuple[str, str]] = set()
         # The limit applies across overlapping timer callbacks and due-now edits.
         self._delivery_slots = asyncio.Semaphore(4)
@@ -179,8 +182,26 @@ class ReminderManager:
         await self._async_evaluate_immediate()
         await self._async_process_due(dt_util.utcnow(), recover_missed=True)
 
+    @contextmanager
+    def _track_delivery(self) -> Iterator[None]:
+        """Keep a provider call and its final write together across a reload."""
+        done = asyncio.get_running_loop().create_future()
+        self._active_deliveries.add(done)
+        try:
+            yield
+        finally:
+            self._active_deliveries.remove(done)
+            done.set_result(None)
+
     async def async_unload(self) -> None:
-        """Cancel callbacks and stop this manager."""
+        """Stop new sends and drain calls already handed to a provider."""
+        async with self._lock:
+            self._draining = True
+            self._cancel_timer()
+        # The provider has its own timeouts. Its outcome needs the manager
+        # lock to commit. Queued claims can be recovered by the next load.
+        if self._active_deliveries:
+            await asyncio.wait(self._active_deliveries)
         async with self._lock:
             if self._unloaded:
                 return
@@ -192,7 +213,6 @@ class ReminderManager:
             self._unloaded = True
             self._pending_results.clear()
             self._unsent_claims.clear()
-            self._cancel_timer()
             for cancel in self._trigger_duration_timers.values():
                 cancel()
             self._trigger_duration_timers.clear()
@@ -2815,7 +2835,7 @@ class ReminderManager:
             checked[pending.id] = pending
         try:
             async with self._lock:
-                if self._unloaded:
+                if self._draining:
                     return
                 self._cancel_timer()
                 eligible = [
@@ -3021,7 +3041,7 @@ class ReminderManager:
                     ready.extend(self._unsent_claims)
                     self._unsent_claims.clear()
                 for when, key, snoozed in self._secondary_deadlines():
-                    if when <= effective_now:
+                    if when <= effective_now and key not in self._queued_retries:
                         reserved.add(key)
                         (snoozes if snoozed else repeats).append(key)
                 self._queued_retries.update(reserved)
@@ -3054,7 +3074,7 @@ class ReminderManager:
                 self._reschedule(force=True)
 
     def _secondary_deadlines(self) -> Iterator[tuple[datetime, tuple[str, str], bool]]:
-        """Yield unreserved repeat and historical snooze deadlines."""
+        """Yield committed repeat and historical snooze deadlines."""
         for reminder in self._reminders.values():
             if reminder.paused:
                 continue
@@ -3067,9 +3087,7 @@ class ReminderManager:
                     when, snoozed = item.due, True
                 else:
                     continue
-                key = (reminder.id, item.id)
-                if key not in self._queued_retries:
-                    yield when, key, snoozed
+                yield when, (reminder.id, item.id), snoozed
 
     async def _async_run_due_workers(
         self,
@@ -3162,7 +3180,7 @@ class ReminderManager:
         )
         async with self._lock:
             if (
-                self._unloaded
+                self._draining
                 or self._reminders.get(reminder_id) is not reminder
                 or self._users.get(reminder.user_id, UserPreferences()) != preferences
             ):
@@ -3198,20 +3216,21 @@ class ReminderManager:
                 item.external_action_id,
             ),
         )
-        result = await self._async_dispatch_filtered(
-            delivery_reminder, permitted, denied
-        )
-        await self._async_finish_delivery(
-            _DeliveryOutcome(
-                reminder_id,
-                claimed_item,
-                result,
-                max(effective_now, dt_util.utcnow()),
-                suppressed,
-                ack_required,
-                historical=True,
+        with self._track_delivery():
+            result = await self._async_dispatch_filtered(
+                delivery_reminder, permitted, denied
             )
-        )
+            await self._async_finish_delivery(
+                _DeliveryOutcome(
+                    reminder_id,
+                    claimed_item,
+                    result,
+                    max(effective_now, dt_util.utcnow()),
+                    suppressed,
+                    ack_required,
+                    historical=True,
+                )
+            )
 
     async def _async_deliver_escalation(
         self, reminder_id: str, occurrence_id: str, effective_now: datetime
@@ -3243,7 +3262,7 @@ class ReminderManager:
             # competing claim invalidates this snapshot. The final scheduling
             # pass will pick up any still-eligible replacement.
             if (
-                self._unloaded
+                self._draining
                 or self._reminders.get(reminder_id) is not reminder
                 or self._users.get(reminder.user_id, UserPreferences()) != preferences
             ):
@@ -3284,22 +3303,23 @@ class ReminderManager:
                 item.external_action_id,
             ),
         )
-        result = await self._async_dispatch_filtered(
-            delivery_reminder, permitted, denied
-        )
-        # A provider may take longer than the entire repeat interval. Space
-        # the next attempt from completion, even when other timers have fired.
-        await self._async_finish_delivery(
-            _DeliveryOutcome(
-                reminder_id,
-                claimed,
-                result,
-                max(effective_now, dt_util.utcnow()),
-                suppressed,
-                True,
-                attempt=attempt,
+        with self._track_delivery():
+            result = await self._async_dispatch_filtered(
+                delivery_reminder, permitted, denied
             )
-        )
+            # A provider may take longer than the entire repeat interval. Space
+            # the next attempt from completion, even when other timers have fired.
+            await self._async_finish_delivery(
+                _DeliveryOutcome(
+                    reminder_id,
+                    claimed,
+                    result,
+                    max(effective_now, dt_util.utcnow()),
+                    suppressed,
+                    True,
+                    attempt=attempt,
+                )
+            )
 
     async def _async_process_trigger_temporal(self, now: datetime) -> None:
         """Apply exact availability, snooze, and expiry boundaries."""
@@ -3355,7 +3375,7 @@ class ReminderManager:
             async with self._lock:
                 claimed = self._reminders.get(reminder_id)
                 if (
-                    self._unloaded
+                    self._draining
                     or claimed is None
                     or claimed.paused
                     or claimed.status is not ReminderStatus.DELIVERING
@@ -3399,19 +3419,20 @@ class ReminderManager:
             if occurrence_id is not None:
                 self._retry_unsent_claim(reminder_id, occurrence_id)
             raise
-        result = await self._async_deliver_with_current_permissions(
-            delivery_reminder, delivery_policy
-        )
-        await self._async_finish_delivery(
-            _DeliveryOutcome(
-                reminder_id,
-                occurrence,
-                result,
-                max(effective_now, dt_util.utcnow()),
-                suppressed,
-                ack_required,
+        with self._track_delivery():
+            result = await self._async_deliver_with_current_permissions(
+                delivery_reminder, delivery_policy
             )
-        )
+            await self._async_finish_delivery(
+                _DeliveryOutcome(
+                    reminder_id,
+                    occurrence,
+                    result,
+                    max(effective_now, dt_util.utcnow()),
+                    suppressed,
+                    ack_required,
+                )
+            )
 
     async def _async_finish_delivery(
         self, outcome: _DeliveryOutcome, *, retry: bool = False
@@ -3635,9 +3656,13 @@ class ReminderManager:
         if self._scheduled_for is None or candidate < self._scheduled_for:
             self._reschedule(force=True)
 
-    def _delivery_deadlines(self) -> Iterator[datetime]:
+    def _delivery_deadlines(self, *, for_timer: bool = False) -> Iterator[datetime]:
         """Actual scheduled sends, excluding maintenance and expiry timers."""
         for when, (key, occurrence_id), snooze in self._secondary_deadlines():
+            # A worker keeps its reservation through the change notification.
+            # Only the timer must ignore it. The sensor needs the new deadline.
+            if for_timer and (key, occurrence_id) in self._queued_retries:
+                continue
             reminder = self._reminders[key]
             if (
                 snooze
@@ -3668,7 +3693,7 @@ class ReminderManager:
 
     def _timer_deadlines(self) -> list[datetime]:
         """Collect actionable work, excluding already claimed or reserved jobs."""
-        candidates = list(self._delivery_deadlines())
+        candidates = list(self._delivery_deadlines(for_timer=True))
         for reminder in self._reminders.values():
             if deadline := finished_cleanup_at(
                 reminder, self._users.get(reminder.user_id)
@@ -3753,7 +3778,7 @@ class ReminderManager:
         if next_due == self._scheduled_for and self._unsub_timer is not None:
             return
         self._cancel_timer()
-        if next_due is None or self._unloaded:
+        if next_due is None or self._draining:
             return
         token = object()
 
