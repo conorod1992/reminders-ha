@@ -108,8 +108,11 @@ class PersistentCleanupCoordinator:
         self._lock = asyncio.Lock()
         self._tracked: dict[str, _TrackedNotification] = {}
         self._pending: dict[str, _CleanupIntent] = {}
-        self._mobile: set[MobileReceipt] = set()
-        self._mobile_retry_at: dict[MobileReceipt, float] = {}
+        # A follow-up reuses the same tag. Count accepted sends in this
+        # runtime so a slow clear cannot consume a newer receipt.
+        self._mobile: dict[MobileReceipt, int] = {}
+        self._mobile_retries: dict[MobileReceipt, tuple[float, int]] = {}
+        self._mobile_wake: asyncio.TimerHandle | None = None
         self._mobile_task: asyncio.Task[None] | None = None
         self._committed: Mapping[str, Reminder] | None = None
         self._mobile_dirty = False
@@ -122,11 +125,9 @@ class PersistentCleanupCoordinator:
             return
         receipts = raw.get("mobile", [])
         if isinstance(receipts, list):
-            self._mobile.update(
-                item
-                for raw_item in receipts
-                if (item := MobileReceipt.from_dict(raw_item))
-            )
+            for raw_item in receipts:
+                if item := MobileReceipt.from_dict(raw_item):
+                    self._mobile[item] = 1
         tracked = raw.get("tracked", {})
         pending = raw.get("pending", {})
         if isinstance(tracked, dict):
@@ -143,13 +144,13 @@ class PersistentCleanupCoordinator:
     async def async_track_mobile(self, receipt: MobileReceipt) -> None:
         """A successful provider call stays successful if cleanup storage fails."""
         async with self._lock:
-            if receipt in self._mobile:
-                return
-            self._mobile.add(receipt)
-            try:
-                await self._async_save_locked()
-            except Exception:
-                _LOGGER.exception("Unable to save a mobile notification receipt")
+            previous = self._mobile.get(receipt, 0)
+            self._mobile[receipt] = previous + 1
+            if not previous:
+                try:
+                    await self._async_save_locked()
+                except Exception:
+                    _LOGGER.exception("Unable to save a mobile notification receipt")
         if self._committed is not None:
             self.schedule_mobile_cleanup(self._committed)
 
@@ -175,12 +176,15 @@ class PersistentCleanupCoordinator:
             while self._mobile_dirty and self._committed is not None:
                 self._mobile_dirty = False
                 now = monotonic()
-                resolved = [
-                    receipt
-                    for receipt in self._mobile
-                    if self._mobile_retry_at.get(receipt, 0) <= now
-                    and receipt.resolved(self._committed)
-                ]
+                versions = {}
+                for receipt, version in self._mobile.items():
+                    if self._mobile_retries.get(receipt, (0, 0))[0] > now:
+                        continue
+                    if receipt.resolved(self._committed):
+                        versions[receipt] = version
+                    else:
+                        self._mobile_retries.pop(receipt, None)
+                resolved = list(versions)
                 cleared: set[MobileReceipt] = set()
                 for index in range(0, len(resolved), 4):
                     batch = resolved[index : index + 4]
@@ -190,24 +194,60 @@ class PersistentCleanupCoordinator:
                     for item, ok in zip(batch, results, strict=True):
                         if ok:
                             cleared.add(item)
-                            self._mobile_retry_at.pop(item, None)
+                            self._mobile_retries.pop(item, None)
                         else:
-                            # Rate-limit retries for disconnected services.
-                            self._mobile_retry_at[item] = monotonic() + 300
+                            # Bound automatic retries for permanently removed
+                            # services. Later edits or a reload can try again.
+                            attempts = self._mobile_retries.get(item, (0, 0))[1]
+                            delay = 300 * 2 ** min(attempts, 3)
+                            self._mobile_retries[item] = (
+                                monotonic() + delay,
+                                attempts + 1,
+                            )
                 if cleared:
                     async with self._lock:
-                        self._mobile.difference_update(cleared)
-                        await self._async_save_locked()
+                        removed = False
+                        for receipt in cleared:
+                            if self._mobile.get(receipt) == versions[receipt]:
+                                del self._mobile[receipt]
+                                removed = True
+                        if removed:
+                            await self._async_save_locked()
         except Exception:
             _LOGGER.exception("Unable to finish mobile notification cleanup")
         finally:
             self._mobile_task = None
+            self._schedule_mobile_retry()
+
+    def _schedule_mobile_retry(self) -> None:
+        """Wake even on an idle system, with one timer across all phones."""
+        if self._mobile_wake is not None:
+            self._mobile_wake.cancel()
+            self._mobile_wake = None
+        if self._committed is None:
+            return
+        deadline = min(
+            (when for when, attempts in self._mobile_retries.values() if attempts <= 3),
+            default=None,
+        )
+        if deadline is not None:
+            self._mobile_wake = asyncio.get_running_loop().call_later(
+                max(1.0, deadline - monotonic()), self._retry_mobile
+            )
+
+    def _retry_mobile(self) -> None:
+        self._mobile_wake = None
+        if self._committed is not None:
+            self.schedule_mobile_cleanup(self._committed)
 
     async def async_stop(self) -> None:
         """Leave unresolved cleanup in durable storage for the next load."""
         if self._events:
             await asyncio.gather(*tuple(self._events), return_exceptions=True)
         self._committed = None
+        if self._mobile_wake is not None:
+            self._mobile_wake.cancel()
+            self._mobile_wake = None
         if self._mobile_task is not None:
             self._mobile_task.cancel()
             await asyncio.gather(self._mobile_task, return_exceptions=True)
@@ -753,7 +793,17 @@ def _tracked_notification_is_resolved(
         ),
         None,
     )
-    return occurrence is None or occurrence.status in _TERMINAL_OCCURRENCE_STATUSES
+    return (
+        occurrence is None
+        or occurrence.status in _TERMINAL_OCCURRENCE_STATUSES
+        or (
+            # A historical snooze keeps its original occurrence ID. A reload
+            # can miss the dismissal event between the save and its dispatch.
+            occurrence.status is OccurrenceStatus.SCHEDULED
+            and occurrence.snoozed
+            and not occurrence.retry_delivery
+        )
+    )
 
 
 def _untrack_volatile(

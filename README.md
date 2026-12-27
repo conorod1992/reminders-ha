@@ -728,7 +728,7 @@ Generic Notify entities receive the standard notification title/message only.
 
 If a selected Companion App service rejects the action payload, Reminders retries that same service once as a normal notification without buttons.
 
-After dismissal, completion, snooze, transfer or deletion, Reminders asks the original Companion App services to clear the matching notification. It tracks only services that accepted a tagged alert. It checks the original owner’s permission again before sending the clear request. Generic notify entities and plain-text fallbacks have no removable tag. Clearing depends on device connectivity and Companion App support.
+After dismissal, completion, snooze, transfer or deletion, Reminders asks the original Companion App services to clear the matching notification. It tracks only services that accepted a tagged alert. It checks the original owner’s permission again before sending the clear request. Generic notify entities and plain-text fallbacks have no removable tag. If a clear request fails in Home Assistant, Reminders retries after 5, 10 and 20 minutes. Later edits or a reload can retry outstanding requests. Clearing depends on device connectivity and Companion App support.
 
 No Home Assistant automation is required to handle these actions.
 

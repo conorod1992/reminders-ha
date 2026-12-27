@@ -385,3 +385,34 @@ async def test_entry_stop_drains_existing_persistent_cleanup():
     closed.set()
     await unloading
     assert work.done() and not cleanup._events
+
+
+async def test_reconcile_snoozed_series_before_lifecycle_dispatch() -> None:
+    """A saved snooze survives a reload that missed the dismissal event."""
+    now = datetime.now(UTC)
+    row = Occurrence("today", now, now, status=OccurrenceStatus.DELIVERED)
+    tomorrow = now + timedelta(days=1)
+    upcoming = Occurrence("tomorrow", tomorrow, tomorrow)
+    reminder = _reminder("series", upcoming, status=ReminderStatus.PENDING).updated(
+        occurrence_history=(row, upcoming)
+    )
+    store = CleanupStore()
+    hass = _hass()
+    before = PersistentCleanupCoordinator(hass, store)
+    notification_id = persistent_notification_id(reminder.id, row.id)
+    await before.async_track(reminder.id, row.id, notification_id)
+    retry = row.updated(
+        status=OccurrenceStatus.SCHEDULED,
+        due=now + timedelta(minutes=10),
+        snoozed=True,
+        redelivery_count=1,
+    )
+    after = reminder.updated(occurrence_history=(retry, upcoming))
+    await before.async_prepare_transition({reminder.id: reminder}, {after.id: after})
+    restored = PersistentCleanupCoordinator(hass, store)
+    await restored.async_load()
+    await restored.async_reconcile({after.id: after})
+    assert notification_id in {
+        call[2]["notification_id"] for call in hass.services.calls
+    }
+    assert not restored._tracked

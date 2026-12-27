@@ -5093,7 +5093,16 @@ def _rotate_notification_action_tokens(values: list[Occurrence]) -> list[Occurre
             "Wait for delivery to finish before changing the recipient"
         )
     return [
-        item.updated(notification_action_token=secrets.token_urlsafe(24))
+        item.updated(
+            notification_action_token=secrets.token_urlsafe(24),
+            # Follow-ups reuse this occurrence. Rotate its tag before a new
+            # owner can receive one on the same Companion App service.
+            redelivery_count=item.redelivery_count
+            + int(
+                item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+                or item.retry_delivery
+            ),
+        )
         if item.notification_action_token
         else item
         for item in values

@@ -2,13 +2,14 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.exceptions import ServiceValidationError
 
+from custom_components.reminders import persistent_cleanup
 from custom_components.reminders.delivery import DeliveryDispatcher, NotifyProvider
-from custom_components.reminders.models import DeliveryPolicy
+from custom_components.reminders.models import DeliveryPolicy, EscalationPolicy
 from custom_components.reminders.persistent_cleanup import (
     PERSISTENT_CLEANUP_COORDINATOR_DATA,
     PersistentCleanupCoordinator,
@@ -156,3 +157,121 @@ async def test_no_clear_after_lost_permission(env, phones):
     await env.manager.async_delete(phones.task.id)
     await phones.drain()
     assert not phones.clears
+
+
+async def test_dismissal_during_late_follow_up_clears_the_last_send(
+    env, phones, monkeypatch
+):
+    """The second send can land after the first clear but before it returns."""
+    m = env.manager
+    await m.async_update(phones.task.id, escalation=EscalationPolicy(1, 5, 2))
+    real_call = m._hass.services.async_call
+    sending, cleared = asyncio.Event(), asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_call(domain, service, data, **kwargs):
+        if service != "mobile_app_real":
+            return await real_call(domain, service, data, **kwargs)
+        if data["message"] == "clear_notification":
+            await real_call(domain, service, data, **kwargs)
+            cleared.set()
+            await release.wait()
+            return
+        sending.set()
+        await cleared.wait()
+        await real_call(domain, service, data, **kwargs)
+
+    monkeypatch.setattr(m._hass.services, "async_call", delayed_call)
+    async with asyncio.timeout(5):
+        repeat = asyncio.create_task(env.tick(2 * MIN))
+        try:
+            await sending.wait()
+            await m.async_acknowledge(phones.task.id)
+            await repeat
+            assert len(phones.clears) == 1
+        finally:
+            release.set()
+        await phones.drain()
+    assert len(phones.sends) == 2
+    assert phones.clears == phones.sends
+    assert not phones.store.data["mobile"]
+
+
+async def test_delayed_clear_cannot_remove_new_owners_follow_up(
+    env, phones, monkeypatch
+):
+    """A transfer may keep the same device but changes whose alert it is."""
+    m = env.manager
+    previous = phones.sends[0]
+    phones.fail = True
+    await m.async_update(
+        phones.task.id, user_id="u2", escalation=EscalationPolicy(1, 5, 2)
+    )
+    await phones.drain()
+    real_call = m._hass.services.async_call
+
+    async def shared_device(domain, service, data, **kwargs):
+        if kwargs["context"].user_id == "u2":
+            if service == "mobile_app_real":
+                phones.sends.append(data["data"]["tag"])
+            return
+        return await real_call(domain, service, data, **kwargs)
+
+    monkeypatch.setattr(m._hass.services, "async_call", shared_device)
+    phones.fail = False
+    await env.tick(2 * MIN)
+    await phones.drain()
+    await phones.restart()
+    assert len(phones.sends) == 2
+    assert phones.clears == [previous]
+    assert phones.sends[1] not in phones.clears
+
+
+@pytest.mark.parametrize("outcome", ["succeed", "stopped", "unavailable"])
+async def test_failed_clear_retries_without_an_unrelated_reminder_edit(
+    env, phones, monkeypatch, outcome
+):
+    """The Companion service may still be loading at startup."""
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_later
+    timers = []
+    now = 100.0
+
+    def capture(delay, callback, *args, **kwargs):
+        if delay >= 299:
+            handle = Mock()
+            timers.append((delay, callback, handle))
+            return handle
+        return schedule(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(persistent_cleanup, "monotonic", lambda: now)
+    monkeypatch.setattr(loop, "call_later", capture)
+    phones.fail = True
+    await env.manager.async_delete(phones.task.id)
+    await phones.drain()
+    assert not phones.clears
+    delay, wake_up, handle = timers[-1]
+    assert delay == 300
+    if outcome == "stopped":
+        await phones.cleanup.async_stop()
+        handle.cancel.assert_called_once()
+        wake_up()
+        assert phones.cleanup._mobile_task is None
+        return
+    if outcome == "unavailable":
+        for expected in [300, 600, 1200]:
+            delay, wake_up, _ = timers[-1]
+            assert delay == expected
+            now += delay
+            wake_up()
+            await phones.drain()
+        assert len(timers) == 3
+        assert phones.store.data["mobile"]
+        return
+    phones.fail = False
+    now += delay
+    wake_up()
+    await phones.drain()
+    assert phones.clears == phones.sends
+    assert not phones.store.data["mobile"]
+    assert len(timers) == 1
