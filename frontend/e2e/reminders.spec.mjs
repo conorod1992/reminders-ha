@@ -543,3 +543,35 @@ test.describe("account changes in a disposable panel", () => {
     await dialog.locator(".cancel").click();
   });
 });
+
+test("restore a snoozed date and switch between one time and daily without losing rules", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const { reminder } = await callReminder(panel, "create_native_scheduled", {
+    title: "Convert " + Date.now(), due: new Date(Date.now() + 86400000).toISOString(),
+    delivery_triggers: [{ trigger: "event", event_type: "reminders_test_wait" }],
+    delivery_conditions: [], completion_triggers: [],
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    await callReminder(panel, "snooze", { ...target, duration_seconds: 900 });
+    await panel.evaluate((element) => element._load());
+    const card = panel.locator(".card", { hasText: reminder.title });
+    const restore = card.getByRole("button", { name: "Restore original time" });
+    await expect(restore).toBeVisible();
+    await restore.click();
+    await expect.poll(async () => (await callReminder(panel, "get", target)).reminder.due).toBe(reminder.due);
+    let current = (await callReminder(panel, "get", target)).reminder;
+    for (const repeat of [true, false]) {
+      await panel.evaluate((element, record) => element._openReminderForm(record), current);
+      const dialog = panel.locator("dialog");
+      await dialog.locator('[name="repeat"]').setChecked(repeat);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).not.toBeVisible();
+      current = (await callReminder(panel, "get", target)).reminder;
+      expect(current.recurring).toBe(repeat);
+      expect(current.delivery_triggers).toEqual(reminder.delivery_triggers);
+      expect(Date.parse(current.due)).toBeGreaterThan(Date.now());
+    }
+  } finally { await callReminder(panel, "delete", target); }
+});

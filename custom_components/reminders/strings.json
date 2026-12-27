@@ -143,6 +143,7 @@
     "snooze": {
       "description": "Reschedule a reminder to an absolute time or by a duration.",
       "fields": {
+        "occurrence_id": {"description": "Select one delivered notification.", "name": "Occurrence ID"},
         "due": {"description": "New absolute due time.", "name": "Due"},
         "duration": {"description": "Duration from now.", "name": "Duration"},
         "reminder_id": {"description": "Reminder UUID.", "name": "Reminder ID"}
@@ -152,6 +153,8 @@
     "update": {
       "description": "Edit a reminder and recalculate scheduling.",
       "fields": {
+        "repeat_schedule": {"description": "Supply a first reminder and frequency to start repeating or a due time to stop.", "name": "Repeat this reminder"},
+        "restore_schedule": {"description": "Undo a snooze on the current scheduled occurrence.", "name": "Restore original time"},
         "channels": {"description": "Logical channels for a custom delivery policy.", "name": "Channels"},
         "delivery_mode": {"description": "Use the user's live defaults or a custom policy.", "name": "Delivery mode"},
         "day_of_month": {"description": "New monthly calendar day.", "name": "Day of month"},

@@ -380,7 +380,15 @@ class RemindersManagementPanel extends HTMLElement {
         && !reminder.recurring && !reminder.managed_externally && !reminder.paused) {
       actions.append(this._action("Retry now", () => this._retryFailed(reminder)));
     }
-    if (!reminder.paused) actions.append(this._action("Snooze", () => this._openSnooze(reminder, single?.id)));
+    const current = reminder.occurrence_history?.find((item) => item.id === reminder.current_occurrence_id);
+    if (!reminder.paused && outstanding.length < 2) {
+      actions.append(this._action("Snooze", () => this._openSnooze(reminder, single?.id)));
+    }
+    if (!reminder.paused && current?.snoozed && current.status === "scheduled" && reminder.activation_type === "time") {
+      actions.append(this._action("Restore original time", () => this._runAction("update", {
+        reminder_id: reminder.id, restore_schedule: true,
+      })));
+    }
     if (single?.status === "awaiting_acknowledgement") {
       actions.append(this._action("Dismiss", () => this._acknowledge(reminder, single.id)));
     }
@@ -523,7 +531,7 @@ class RemindersManagementPanel extends HTMLElement {
         <div id="time-activation" class="activation-panel">
           <div class="quick" ${reminder || recurring ? "hidden" : ""}><button type="button" data-quick="10m">10 minutes</button><button type="button" data-quick="30m">30 minutes</button><button type="button" data-quick="1h">1 hour</button><button type="button" data-quick="later">Later today</button><button type="button" data-quick="tomorrow">Tomorrow morning</button></div>
           <div class="fieldrow"><label>Date<input name="date" type="date" required></label><label>Time<input name="time" type="time" required></label></div>
-          ${reminder ? "" : '<label class="repeat-toggle"><span><input name="repeat" type="checkbox"> Repeat this reminder</span></label>'}
+          ${reminder?.paused ? "" : '<label class="repeat-toggle"><span><input name="repeat" type="checkbox"> Repeat this reminder</span></label>'}
           <div id="recurrence" class="hidden">
             <div class="fieldrow"><label>Repeat<select name="frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label><label>Every<input name="interval" type="number" min="1" value="1"></label></div>
             <div id="weekly" class="hidden"><span>Days</span><div class="checkrow weekdays"></div><div class="quick"><button type="button" data-days="weekday">Weekdays</button><button type="button" data-days="weekend">Weekends</button></div></div>
@@ -721,7 +729,25 @@ class RemindersManagementPanel extends HTMLElement {
       for (const input of form.querySelectorAll("[name=weekday]")) input.checked = selected.includes(input.value);
       this._updateBehaviorSummary(form);
     };
-    if (form.elements.repeat) form.elements.repeat.onchange = () => this._syncRecurrence(form, form.elements.repeat.checked);
+    if (form.elements.repeat) form.elements.repeat.onchange = () => {
+      const repeating = form.elements.repeat.checked;
+      if (reminder?.recurring) {
+        // Use the next actual date, never the (possibly years-old) series anchor.
+        if (!repeating) {
+          form._seriesTime = { date: form.elements.date.value, time: form.elements.time.value };
+          const next = reminder.due && Date.parse(reminder.due) > Date.now()
+            ? zonedInputParts(reminder.due, this._hass.config.time_zone) : { date: "", time: "" };
+          form.elements.date.value = next.date;
+          form.elements.time.value = next.time;
+        } else if (form._seriesTime) {
+          form.elements.date.value = form._seriesTime.date;
+          form.elements.time.value = form._seriesTime.time;
+        }
+      }
+      this._syncRecurrence(form, repeating);
+      this._syncTimeRequired(form);
+      this._updateBehaviorSummary(form);
+    };
     form.elements.activation_type.onchange = () => this._syncActivation(form);
     form.elements.trigger_type.onchange = () => this._syncTriggerType(form);
     form.elements.repeat_policy.onchange = () => this._syncTriggerType(form);
@@ -830,7 +856,7 @@ class RemindersManagementPanel extends HTMLElement {
     form.querySelector(".repeat-toggle")?.classList.toggle("hidden", triggered);
     this._syncTimeRequired(form);
     if (triggered && form.elements.repeat) form.elements.repeat.checked = false;
-    this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true"));
+    this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked ?? form.dataset.recurring === "true"));
     this._syncTriggerType(form);
     for (const item of form.querySelectorAll(".context-option")) item.classList.toggle("hidden", triggered);
   }
@@ -839,7 +865,7 @@ class RemindersManagementPanel extends HTMLElement {
     const original = form._editingReminder;
     const noSchedule = original?.activation_type === "time" && !original.due && !original.recurring;
     const required = form.elements.activation_type.value === "time"
-      && (!noSchedule || Boolean(form.elements.date.value || form.elements.time.value));
+      && (!noSchedule || form.elements.repeat?.checked || Boolean(form.elements.date.value || form.elements.time.value));
     form.elements.date.required = required;
     form.elements.time.required = required;
   }
@@ -1053,7 +1079,7 @@ class RemindersManagementPanel extends HTMLElement {
   _updateBehaviorSummary(form) {
     const list = form.querySelector(".behavior-summary ul");
     const triggered = form.elements.activation_type.value === "trigger";
-    const recurring = !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true");
+    const recurring = !triggered && Boolean(form.elements.repeat?.checked ?? form.dataset.recurring === "true");
     const original = form._editingReminder;
     const completeTime = form.elements.date.value && form.elements.time.value;
     const rule = recurring && completeTime ? this._recurrenceData(form) : null;
@@ -1069,7 +1095,7 @@ class RemindersManagementPanel extends HTMLElement {
     else if (completeTime) {
       const timezone = recurring ? (form.elements.timezone.value || this._hass.config.time_zone) : this._hass.config.time_zone;
       const language = this._hass.locale?.language;
-      const unchanged = original && original.activation_type !== "trigger" && (recurring
+      const unchanged = original && Boolean(original.recurring) === recurring && original.activation_type !== "trigger" && (recurring
         ? !changed
         : !form._relativeDue && form.elements.date.value === form._initialTimes?.date
           && form.elements.time.value === form._initialTimes?.time);
@@ -1119,7 +1145,7 @@ class RemindersManagementPanel extends HTMLElement {
     save.disabled = true;
     try {
     const triggered = form.elements.activation_type.value === "trigger";
-    const recurring = !triggered && (reminder?.recurring || form.elements.repeat?.checked);
+    const recurring = !triggered && Boolean(form.elements.repeat?.checked ?? reminder?.recurring);
     const data = {
       title: form.elements.title.value,
       message: form.elements.message.value || null,
@@ -1168,6 +1194,7 @@ class RemindersManagementPanel extends HTMLElement {
         if (reminder ? value !== form._initialTimes?.[name] : value) data[name] = value || null;
       }
     } else {
+      if (reminder && recurring !== Boolean(reminder.recurring)) data.repeat_schedule = recurring;
       if (recurring) {
         const recurrenceData = this._recurrenceData(form);
         if (reminder) {
@@ -1175,7 +1202,7 @@ class RemindersManagementPanel extends HTMLElement {
           recurrenceData.occurrence_count = form.elements.occurrence_count.value ? Number(form.elements.occurrence_count.value) : null;
         }
         if (!reminder || this._recurrenceChanged(recurrenceData, reminder.recurrence)) Object.assign(data, recurrenceData);
-      } else if (!reminder || reminder.activation_type === "trigger" || form._relativeDue
+      } else if (!reminder || reminder.recurring || reminder.activation_type === "trigger" || form._relativeDue
           || form.elements.date.value !== form._initialTimes?.date
           || form.elements.time.value !== form._initialTimes?.time) {
         data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);
@@ -1210,7 +1237,9 @@ class RemindersManagementPanel extends HTMLElement {
     const dialog = this.shadowRoot.querySelector("#dialog");
     const triggered = reminder.activation_type === "trigger" && !occurrenceId;
     const hint = triggered
-      ? "Matching triggers are ignored until the snooze ends; it will then wait for the next matching change."
+      ? reminder.occurrence_history?.some((item) => item.id === reminder.current_occurrence_id && item.status === "delivered")
+        ? "Choose a time to repeat this notification, or wait for the next trigger."
+        : "Matching triggers are ignored until the snooze ends. The next matching change will activate the reminder."
       : reminder.recurring
         ? "Only this occurrence moves; the series stays anchored."
         : reminder.title;

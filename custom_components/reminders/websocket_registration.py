@@ -75,7 +75,7 @@ def _attention_reason(reminder: Reminder) -> str | None:
 
 def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, Any]:
     """Serialize a list row without embedding unrelated retained history."""
-    result = reminder.to_dict()
+    result = reminder.updated(occurrence_history=()).to_dict()
     result["occurrence_history"] = [
         item.to_dict()
         for item in reminder.occurrence_history
@@ -87,12 +87,19 @@ def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, A
         )
         or (
             item.status is OccurrenceStatus.DELIVERED
-            and (reminder.allow_manual_completion or reminder.external_actions)
+            and (
+                reminder.allow_manual_completion
+                or reminder.external_actions
+                or (
+                    reminder.activation_type is ActivationType.TRIGGER
+                    and reminder.current_occurrence_id == item.id
+                )
+            )
         )
         or (
             item.status is OccurrenceStatus.SCHEDULED
             and item.id == reminder.current_occurrence_id
-            and reminder.allow_manual_completion
+            and (reminder.allow_manual_completion or item.snoozed)
             and reminder.activation_type is ActivationType.TIME
             and reminder.status is ReminderStatus.PENDING
             and not reminder.paused

@@ -203,6 +203,8 @@ UPDATE_FIELDS: dict[Any, Any] = {
     vol.Optional("due"): vol.Any(datetime, cv.string),
     vol.Optional("user_id"): cv.string,
     vol.Optional("delivery_mode"): vol.In(("default", "custom")),
+    vol.Optional("repeat_schedule"): cv.boolean,
+    vol.Optional("restore_schedule"): cv.boolean,
     vol.Optional("first_reminder"): vol.Any(datetime, cv.string),
     vol.Optional("frequency"): vol.In(tuple(RecurrenceFrequency)),
     vol.Optional("interval"): vol.All(vol.Coerce(int), vol.Range(min=1)),
@@ -265,6 +267,7 @@ SNOOZE_SCHEMA = vol.All(
     Schema(
         {
             vol.Required("reminder_id"): cv.string,
+            vol.Optional("occurrence_id"): cv.string,
             vol.Optional("due"): vol.Any(datetime, cv.string),
             vol.Optional("duration"): cv.time_period,
             vol.Optional("wait_for_next_trigger"): cv.boolean,
@@ -527,27 +530,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             key in call.data for key in POLICY_FIELDS
         ):
             changes["delivery_policy"] = _policy_from_data(call.data)
-        recurrence_fields = {
-            "first_reminder",
-            "frequency",
-            "interval",
-            "weekdays",
-            "day_of_month",
-            "monthly_mode",
-            "monthly_weekday",
-            "monthly_week",
-            "end_date",
-            "occurrence_count",
-            "timezone",
-        }
-        if recurrence_fields.intersection(call.data):
-            if reminder.recurrence is None:
-                raise ReminderValidationError(
-                    "Recurrence fields can only update a recurring reminder"
-                )
-            changes["recurrence"] = _recurrence_from_data(
-                hass, call.data, reminder.recurrence
-            )
+        changes.update(_recurrence_edits(hass, call.data, reminder))
         updated = await manager.async_update(
             reminder.id, expected_user_id=reminder.user_id, **changes
         )
@@ -563,6 +546,10 @@ def async_register_services(hass: HomeAssistant) -> None:
         reminder = await _get_authorized(hass, manager, call, call.data["reminder_id"])
         if "due" in call.data and "duration" in call.data:
             raise ServiceValidationError("Provide due or duration, not both")
+        if call.data.get("wait_for_next_trigger") and "occurrence_id" in call.data:
+            raise ReminderValidationError(
+                "Occurrence snooze requires a duration or due time"
+            )
         if call.data.get("wait_for_next_trigger"):
             if "due" in call.data or "duration" in call.data:
                 raise ServiceValidationError(
@@ -574,6 +561,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             return {"reminder": updated.to_dict()} if call.return_response else None
         updated = await manager.async_snooze(
             reminder.id,
+            occurrence_id=call.data.get("occurrence_id"),
             expected_user_id=reminder.user_id,
             due=(
                 _parse_datetime(hass, call.data["due"]) if "due" in call.data else None
@@ -820,6 +808,52 @@ def _parse_datetime(hass: HomeAssistant, value: datetime | str) -> datetime:
             raise ServiceValidationError("Home Assistant timezone is invalid")
         parsed = parsed.replace(tzinfo=timezone)
     return dt_util.as_utc(parsed)
+
+
+def _recurrence_edits(
+    hass: HomeAssistant, data: Any, reminder: Reminder
+) -> dict[str, Any]:
+    """Parse schedule edits identically for voice, services and both panel editors."""
+    fields = {
+        "first_reminder",
+        "frequency",
+        "interval",
+        "weekdays",
+        "day_of_month",
+        "timezone",
+        "monthly_mode",
+        "monthly_weekday",
+        "monthly_week",
+        "end_date",
+        "occurrence_count",
+    }
+    editing = bool(fields.intersection(data))
+    repeat = data.get("repeat_schedule")
+    if data.get("restore_schedule"):
+        if editing or repeat is not None or "due" in data:
+            raise ReminderValidationError(
+                "Restoring a snooze cannot change the schedule"
+            )
+        return {"restore_schedule": True}
+    if repeat is False:
+        if editing or "due" not in data:
+            raise ReminderValidationError("Provide only a due time to stop repeating")
+        return {"recurrence": None}
+    if editing or repeat is True:
+        if reminder.recurrence is None and repeat is not True:
+            raise ReminderValidationError(
+                "Set repeat_schedule to true to start a recurring reminder"
+            )
+        if "due" in data:
+            raise ReminderValidationError("Use first_reminder for a recurring schedule")
+        if reminder.recurrence is None and not {"first_reminder", "frequency"}.issubset(
+            data
+        ):
+            raise ReminderValidationError(
+                "Converting to a series requires first_reminder and frequency"
+            )
+        return {"recurrence": _recurrence_from_data(hass, data, reminder.recurrence)}
+    return {}
 
 
 def _recurrence_from_data(

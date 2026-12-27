@@ -176,6 +176,7 @@ class ReminderManager:
                 )
         await self._trigger_registry.async_sync(self._reminders.values())
         await self._async_restore_trigger_durations()
+        await self._async_recover_unstarted_waits()
         await self._async_evaluate_immediate()
         await self._async_process_due(dt_util.utcnow(), recover_missed=True)
 
@@ -700,6 +701,7 @@ class ReminderManager:
                 "due",
                 "delivery_policy",
                 "user_id",
+                "restore_schedule",
                 "recurrence",
                 "acknowledgement_policy",
                 "quiet_hours_policy",
@@ -1185,11 +1187,49 @@ class ReminderManager:
         expected_user_id: str | None = None,
         due: datetime | None = None,
         duration: timedelta | None = None,
+        occurrence_id: str | None = None,
     ) -> Reminder:
-        """Move only the active occurrence to a new due time."""
+        """Prefer the delivered notification to a series' future placeholder."""
         if (due is None) == (duration is None):
             raise ReminderValidationError("Provide exactly one of due or duration")
         current = await self.async_get(reminder_id)
+        _validate_expected_owner(current, expected_user_id)
+        if current.paused:
+            raise ReminderValidationError("Resume the paused series before snoozing")
+        if current.status is ReminderStatus.DELIVERING:
+            raise ReminderValidationError("Reminder is currently being delivered")
+        if duration is not None and duration <= timedelta(0):
+            raise ReminderValidationError("Snooze duration must be positive")
+        if (
+            occurrence_id is not None
+            or current.recurrence
+            or current.activation_type is ActivationType.TRIGGER
+        ):
+            target = (
+                _snooze_target(current)
+                if occurrence_id is None
+                else _find_occurrence(current, occurrence_id)
+            )
+            if occurrence_id is not None and target is None:
+                raise ReminderValidationError("Unknown occurrence_id")
+            if target is not None:
+                if due is not None:
+                    duration = _normalize_due(due) - dt_util.utcnow()
+                assert duration is not None
+                updated = await self.async_snooze_occurrence(
+                    reminder_id,
+                    target.id,
+                    duration,
+                    expected_user_id=current.user_id,
+                    _expected=current,
+                    _due=due,
+                )
+                if updated is None:
+                    raise ReminderValidationError(
+                        "Occurrence is no longer available to snooze"
+                    )
+                return updated
+        snapshot = current
         if current.activation_type is ActivationType.TRIGGER:
             if duration is None:
                 raise ReminderValidationError(
@@ -1199,10 +1239,8 @@ class ReminderManager:
             snoozed_until = _normalize_due(now + duration)
             async with self._lock:
                 current = self._require(reminder_id, expected_user_id=expected_user_id)
-                if current.status is ReminderStatus.DELIVERING:
-                    raise ReminderValidationError(
-                        "Reminder is currently being delivered"
-                    )
+                if current is not snapshot:
+                    raise ReminderValidationError("Reminder changed before snoozing")
                 if current.expires_at is not None and current.expires_at <= now:
                     raise ReminderValidationError("Triggered reminder has expired")
                 history = list(current.occurrence_history)
@@ -1214,25 +1252,6 @@ class ReminderManager:
                             status=OccurrenceStatus.CANCELLED,
                             completed_at=now,
                             completion_reason="waiting_for_next_trigger",
-                        ),
-                    )
-                if active and active.status in {
-                    OccurrenceStatus.DELIVERED,
-                    OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
-                }:
-                    history = _replace_occurrence(
-                        history,
-                        active.updated(
-                            status=(
-                                OccurrenceStatus.ACKNOWLEDGED
-                                if active.status
-                                is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-                                else active.status
-                            ),
-                            snoozed=True,
-                            snoozed_at=dt_util.utcnow(),
-                            completion_source="snooze",
-                            next_escalation_at=None,
                         ),
                     )
                 updated = _replace_trigger_duration_wait(
@@ -1265,12 +1284,8 @@ class ReminderManager:
         new_due = _normalize_due(new_due)
         async with self._lock:
             current = self._require(reminder_id, expected_user_id=expected_user_id)
-            if current.paused:
-                raise ReminderValidationError(
-                    "Resume the paused series before snoozing"
-                )
-            if current.status is ReminderStatus.DELIVERING:
-                raise ReminderValidationError("Reminder is currently being delivered")
+            if current is not snapshot:
+                raise ReminderValidationError("Reminder changed before snoozing")
             occurrence = _find_occurrence(current, current.current_occurrence_id)
             if occurrence is None:
                 if current.status is not ReminderStatus.PENDING:
@@ -1421,15 +1436,17 @@ class ReminderManager:
         duration: timedelta,
         *,
         expected_user_id: str | None = None,
+        _expected: Reminder | None = None,
+        _due: datetime | None = None,
     ) -> Reminder | None:
         """Snooze exactly one delivered occurrence, idempotently."""
         if duration <= timedelta(0):
             raise ReminderValidationError("Snooze duration must be positive")
         now = dt_util.utcnow()
-        new_due = _normalize_due(now + duration)
+        new_due = _normalize_due(_due if _due is not None else now + duration)
         async with self._lock:
             current = self._reminders.get(reminder_id)
-            if current is None:
+            if current is None or (_expected is not None and current is not _expected):
                 return None
             _validate_expected_owner(current, expected_user_id)
             if (
@@ -1602,6 +1619,7 @@ class ReminderManager:
                     current_occurrence_id=current_occurrence_id,
                     updated_at=now,
                 )
+                updated = _preserve_trigger_attention(updated, now)
             candidate = dict(self._reminders)
             candidate[reminder.id] = updated
             await self._async_persist_state(candidate, self._users)
@@ -1652,9 +1670,22 @@ class ReminderManager:
                 )
                 and (occurrence_id is None or item.id == occurrence_id)
             ]
+            if occurrence_id is None:
+                delivered = [
+                    item
+                    for item in candidates
+                    if item.status is not OccurrenceStatus.SCHEDULED
+                ]
+                if delivered:
+                    candidates = delivered
+                elif reminder.recurrence and _recently_resolved(
+                    reminder, dt_util.utcnow()
+                ):
+                    # A second "done" must not consume tomorrow's placeholder.
+                    candidates = []
             if len(candidates) != 1:
                 raise ReminderValidationError(
-                    "Exactly one matching active occurrence is required"
+                    "Select exactly one active occurrence with occurrence_id."
                 )
             now = dt_util.utcnow()
             completed = candidates[0].updated(
@@ -1688,6 +1719,7 @@ class ReminderManager:
                     current_occurrence_id=current_occurrence_id,
                     updated_at=now,
                 )
+                updated = _preserve_trigger_attention(updated, now)
             candidate = dict(self._reminders)
             candidate[reminder.id] = updated
             await self._async_persist_state(candidate, self._users)
@@ -2027,6 +2059,7 @@ class ReminderManager:
             current = _replace_trigger_duration_wait(current, "complete_when", None)
             occurrence = _automatic_completion_occurrence(current)
             if occurrence is None or occurrence.status not in {
+                OccurrenceStatus.DELIVERED,
                 OccurrenceStatus.SCHEDULED,
                 OccurrenceStatus.WAITING_FOR_CONTEXT,
                 OccurrenceStatus.DELIVERING,
@@ -2249,6 +2282,7 @@ class ReminderManager:
         role: str,
         cause: str,
         context: dict[str, Any],
+        expected: Reminder | None = None,
     ) -> None:
         """Persist a transition duration before installing its in-memory timer."""
         now = dt_util.utcnow()
@@ -2257,6 +2291,7 @@ class ReminderManager:
             if (
                 self._unloaded
                 or current is None
+                or (expected is not None and current is not expected)
                 or (
                     role == "deliver_when"
                     and current.status is not ReminderStatus.WAITING_FOR_CONTEXT
@@ -2353,7 +2388,30 @@ class ReminderManager:
         for reminder, role in valid:
             self._schedule_trigger_duration(reminder, role)
 
-    def _schedule_trigger_duration(self, reminder: Reminder, role: str) -> None:
+    async def _async_recover_unstarted_waits(self) -> None:
+        """Restore older waits saved without a timer, starting conservatively now."""
+        for reminder in tuple(self._reminders.values()):
+            trigger = reminder.deliver_when
+            if (
+                reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
+                and trigger
+                and trigger.for_seconds
+                and not _trigger_duration_wait(reminder, "deliver_when")
+                and await async_trigger_permitted(self._hass, reminder.user_id, trigger)
+                and self._reminders.get(reminder.id) is reminder
+                and self._trigger_registry.condition_is_currently_matching(trigger)
+            ):
+                await self._async_start_trigger_duration(
+                    reminder.id,
+                    role="deliver_when",
+                    cause="already_matching",
+                    context={"already_matching": True},
+                    expected=reminder,
+                )
+
+    def _schedule_trigger_duration(
+        self, reminder: Reminder, role: str, *, failures: int = 0
+    ) -> None:
         """Install one reminder-local timer for a durable shared-listener wait."""
         trigger = _trigger_for_duration_role(reminder, role)
         wait = _trigger_duration_wait(reminder, role)
@@ -2440,8 +2498,26 @@ class ReminderManager:
                         reminder_id, role, expected_wait=wait
                     )
 
+        async def run_timer(now: datetime) -> None:
+            try:
+                await elapsed(now)
+            except Exception:
+                # The callback consumes its timer before the durable transition.
+                # A failed write must not strand the old wait or re-send a claim.
+                latest = self._reminders.get(key[0])
+                if (
+                    not self._unloaded
+                    and latest is not None
+                    and _trigger_duration_wait(latest, role) == wait
+                    and self._trigger_duration_timer_tokens.get(key) in (None, token)
+                ):
+                    self._schedule_trigger_duration(latest, role, failures=failures + 1)
+                raise
+
+        if failures:
+            remaining = max(remaining, min(300, 5 * 2 ** min(failures - 1, 6)))
         self._trigger_duration_timers[key] = async_call_later(
-            self._hass, remaining, elapsed
+            self._hass, remaining, run_timer
         )
 
     def _cancel_trigger_duration_timer(self, key: tuple[str, str]) -> None:
@@ -2837,7 +2913,16 @@ class ReminderManager:
                             snoozed_until=None,
                             updated_at=effective_now,
                         )
-                        waiting.append(reminder)
+                        if (
+                            trigger.for_seconds
+                            and self._trigger_registry.condition_is_currently_matching(
+                                trigger
+                            )
+                        ):
+                            candidate[reminder.id] = _start_matching_delivery_wait(
+                                candidate[reminder.id], effective_now
+                            )
+                        waiting.append(candidate[reminder.id])
                 if due or waiting or missed or expired:
                     for reminder in due:
                         assert reminder.due is not None
@@ -2876,6 +2961,8 @@ class ReminderManager:
                 # Re-arm before waiting on a provider. Another callback can
                 # safely dispatch a newly due reminder while these are pending.
                 self._reschedule(force=True)
+            for waiting_reminder in waiting:
+                self._schedule_trigger_duration(waiting_reminder, "deliver_when")
             if waiting or missed or expired:
                 owners = {item.user_id for item in waiting}
                 for reminder, occurrence in (*missed, *expired):
@@ -3701,6 +3788,36 @@ def _normalize_schedule_edit(current: Reminder, changes: dict[str, Any]) -> None
     for field in ("escalation", "recurrence"):
         if field in changes and changes[field] == getattr(current, field):
             changes.pop(field)
+    if changes.pop("restore_schedule", False):
+        active = _find_occurrence(current, current.current_occurrence_id)
+        if (
+            "due" in changes
+            or "recurrence" in changes
+            or current.paused
+            or current.activation_type is not ActivationType.TIME
+            or not active
+            or not active.snoozed
+            or active.status is not OccurrenceStatus.SCHEDULED
+        ):
+            raise ReminderValidationError(
+                "Restore needs a snoozed occurrence and no other schedule change"
+            )
+        changes["due"] = current.scheduled_due or active.scheduled_due
+        return
+    if "recurrence" in changes:
+        converting = (current.recurrence is None) != (changes["recurrence"] is None)
+        if converting and (current.paused or current.managed_externally):
+            raise ReminderValidationError(
+                "Cannot convert a paused or externally managed reminder"
+            )
+        if changes["recurrence"] is None and "due" not in changes:
+            raise ReminderValidationError(
+                "Converting a series to one time requires a due date"
+            )
+        if changes["recurrence"] is not None and "due" in changes:
+            raise ReminderValidationError(
+                "Provide either a recurrence or a one-time due date"
+            )
     if "due" not in changes or current.recurrence is not None:
         return
     due = _normalize_due(changes["due"])
@@ -3739,7 +3856,15 @@ def _apply_schedule_change(
         snoozed_until=None,
         status=ReminderStatus.PENDING,
     )
-    if "recurrence" in changes:
+    if "recurrence" in changes and (
+        changes["recurrence"] is None or current.recurrence is None
+    ):
+        changes.update(
+            last_occurrence_due=None,
+            last_occurrence_status=None,
+            current_occurrence_number=1,
+        )
+    if changes.get("recurrence") is not None:
         rule = changes["recurrence"]
         if not isinstance(rule, RecurrenceRule):
             raise ReminderValidationError("Recurrence rule is invalid")
@@ -3760,11 +3885,15 @@ def _apply_schedule_change(
             )
             return history, False
     else:
-        if current.recurrence is not None:
+        next_due = _normalize_due(changes["due"])
+        if (
+            current.recurrence is not None
+            and "recurrence" not in changes
+            and not (active and active.snoozed and next_due == active.scheduled_due)
+        ):
             raise ReminderValidationError(
                 "Recurring due time is derived from its recurrence rule"
             )
-        next_due = _normalize_due(changes["due"])
         if active is None:
             occurrence = _new_occurrence(next_due)
             history.append(occurrence)
@@ -3776,7 +3905,12 @@ def _apply_schedule_change(
                 retry_delivery=False,
                 snoozed=False,
                 snoozed_at=None,
-                escalation_attempt_count=0,
+                escalation_attempt_count=(
+                    active.escalation_attempt_count
+                    if active.snoozed
+                    and next_due == (current.scheduled_due or active.scheduled_due)
+                    else 0
+                ),
                 context_eligible_at=None,
                 expires_at=None,
             )
@@ -4015,7 +4149,7 @@ def _expire_trigger(reminder: Reminder, now: datetime) -> Reminder:
         and reminder.status is not ReminderStatus.EXPIRED
     ):
         return reminder.updated(occurrence_history=history, updated_at=now)
-    return _replace_trigger_duration_wait(reminder, "activation", None).updated(
+    expired = _replace_trigger_duration_wait(reminder, "activation", None).updated(
         status=ReminderStatus.EXPIRED,
         occurrence_history=history,
         due=None,
@@ -4023,6 +4157,29 @@ def _expire_trigger(reminder: Reminder, now: datetime) -> Reminder:
         snoozed_until=None,
         updated_at=now,
     )
+    return _preserve_trigger_attention(expired, now)
+
+
+def _preserve_trigger_attention(reminder: Reminder, now: datetime) -> Reminder:
+    """An activation deadline does not withdraw alerts already sent."""
+    if (
+        reminder.activation_type is ActivationType.TRIGGER
+        and reminder.expires_at is not None
+        and reminder.expires_at <= now
+        and reminder.status
+        in {
+            ReminderStatus.EXPIRED,
+            ReminderStatus.ACKNOWLEDGED,
+            ReminderStatus.COMPLETED,
+        }
+    ):
+        for row in reminder.occurrence_history:
+            if row.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT:
+                return reminder.updated(
+                    status=ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+                    current_occurrence_id=row.id,
+                )
+    return reminder
 
 
 def _trigger_waiting_status(
@@ -4052,6 +4209,16 @@ def _sanitise_trigger_context(context: dict[str, Any]) -> dict[str, Any]:
                 or child_value is None
             }
     return result
+
+
+def _start_matching_delivery_wait(reminder: Reminder, now: datetime) -> Reminder:
+    return _replace_trigger_duration_wait(
+        reminder,
+        "deliver_when",
+        TriggerDurationWait(
+            "deliver_when", now, "already_matching", {"already_matching": True}
+        ),
+    )
 
 
 def _trigger_for_duration_role(
@@ -4376,12 +4543,15 @@ def _record_outcome(
             status = _trigger_waiting_status(
                 effective_now, current.available_from, current.expires_at
             )
-        return updated.updated(
+        updated = updated.updated(
             status=status,
             due=None,
             last_occurrence_due=effective_now,
             last_occurrence_status=updated.status,
         )
+        if status is ReminderStatus.EXPIRED:
+            return _expire_trigger(updated, effective_now)
+        return updated
     return updated
 
 
@@ -4487,7 +4657,7 @@ def _resolve_automatic_occurrence(
         return _resolve_series_occurrence(current, history, completed, now)
     if current.activation_type is ActivationType.TRIGGER:
         repeat = current.repeat_policy is not TriggerRepeatPolicy.ONCE
-        return current.updated(
+        resolved = current.updated(
             status=_trigger_waiting_status(
                 now, current.available_from, current.expires_at
             )
@@ -4500,10 +4670,62 @@ def _resolve_automatic_occurrence(
             occurrence_history=tuple(history),
             updated_at=now,
         )
+        return _preserve_trigger_attention(resolved, now)
     return current.updated(
         status=ReminderStatus.COMPLETED,
         occurrence_history=tuple(history),
         updated_at=now,
+    )
+
+
+def _snooze_target(reminder: Reminder) -> Occurrence | None:
+    """Resolve an implicit request only when its target is unambiguous."""
+    awaiting = [
+        item
+        for item in reminder.occurrence_history
+        if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+    ]
+    if len(awaiting) > 1:
+        raise ReminderValidationError(
+            "Multiple alerts are waiting. Specify occurrence_id."
+        )
+    if awaiting:
+        return awaiting[0]
+    active = _find_occurrence(reminder, reminder.current_occurrence_id)
+    if active and active.status is OccurrenceStatus.DELIVERED:
+        return active
+    if (
+        reminder.recurrence
+        and active
+        and active.status is OccurrenceStatus.SCHEDULED
+        and not active.snoozed
+        and reminder.last_occurrence_due is not None
+    ):
+        previous = next(
+            (
+                item
+                for item in reversed(reminder.occurrence_history)
+                if item.scheduled_due == reminder.last_occurrence_due
+            ),
+            None,
+        )
+        if previous and previous.status is OccurrenceStatus.DELIVERED:
+            return previous
+        if previous and _historical_snooze(reminder, previous):
+            raise ReminderValidationError("This occurrence is already snoozed")
+    return None
+
+
+_COMPLETION_WINDOW = timedelta(hours=1)
+
+
+def _recently_resolved(reminder: Reminder, now: datetime) -> bool:
+    return any(
+        item.status in {OccurrenceStatus.COMPLETED, OccurrenceStatus.ACKNOWLEDGED}
+        and stamp is not None
+        and now - _COMPLETION_WINDOW <= stamp <= now
+        for item in reminder.occurrence_history
+        for stamp in (item.completed_at or item.acknowledged_at,)
     )
 
 
@@ -4531,7 +4753,34 @@ def _automatic_completion_occurrence(reminder: Reminder) -> Occurrence | None:
     ]
     if older_awaiting:
         return min(older_awaiting, key=_completion_order)
-    return _find_occurrence(reminder, reminder.current_occurrence_id)
+    active = _find_occurrence(reminder, reminder.current_occurrence_id)
+    if active and active.status is OccurrenceStatus.DELIVERED:
+        return None
+    if (
+        reminder.recurrence
+        and active
+        and active.status is OccurrenceStatus.SCHEDULED
+        and not active.snoozed
+    ):
+        now = dt_util.utcnow()
+        recent = next(
+            (
+                row
+                for row in reversed(reminder.occurrence_history)
+                if row.scheduled_due == reminder.last_occurrence_due
+            ),
+            None,
+        )
+        if (
+            recent
+            and recent.status is OccurrenceStatus.DELIVERED
+            and recent.delivered_at
+            and now - recent.delivered_at <= _COMPLETION_WINDOW
+        ):
+            return recent
+        if active.due > now + _COMPLETION_WINDOW or _recently_resolved(reminder, now):
+            return None
+    return active
 
 
 def _completion_order(occurrence: Occurrence) -> tuple[datetime, datetime, str]:

@@ -354,6 +354,12 @@ Repeating reminders stay tied to the date and time you originally choose.
 
 Snoozing a reminder or receiving it late does not gradually shift future occurrences.
 
+After delivery, **Snooze** repeats the notification you just received and keeps the next scheduled date. When several alerts are waiting, use the buttons beside a specific date or supply its `occurrence_id` to `reminders.snooze` or `reminders.complete`. **Done now** explicitly selects the upcoming task.
+
+Use **Restore original time** to undo a snooze on the current scheduled reminder. If that time has passed, the normal overdue rules apply. To do the same with `reminders.update`, set `restore_schedule: true` without other schedule fields. Sending the same schedule again still preserves a snooze.
+
+To switch between one time and repeating, edit **Repeat this reminder**. Resume a paused series first. Change externally managed schedules at their source. In `reminders.update`, use `repeat_schedule: true` with `first_reminder` and `frequency`, or `repeat_schedule: false` with `due`. The reminder keeps its history.
+
 Supported patterns include:
 
 - every day
@@ -434,7 +440,7 @@ Example:
 
 Before delivery, automatic completion cancels that occurrence.
 
-After delivery, it can resolve an occurrence that was still waiting for acknowledgement.
+For repeating reminders, **Complete when** can complete the next scheduled occurrence up to one hour early. During the hour after a delivery, it can record that task as completed even without required dismissal. An outstanding dismissal or snoozed retry can still be resolved later. A repeated event immediately after completing or dismissing a task cannot complete the next scheduled date.
 
 **Complete when** stays active for a snoozed notification, including when a newer date has already been completed. Resolving the older notification leaves the newer date alone.
 
@@ -577,7 +583,7 @@ Numeric triggers fire when the value crosses into the requested range rather tha
 
 Zone triggers use Home Assistant's normal zone/location handling.
 
-`unknown`, `unavailable`, missing, and non-numeric values are treated as non-matches.
+For built-in state and numeric triggers, reconnecting from a missing, `unknown` or `unavailable` state does not count as a transition. A numeric threshold requires two valid readings. If a **Deliver when** condition is already true at the due time, its minimum duration starts then. A device going offline interrupts the duration. Home Assistant automation triggers follow Home Assistant’s own rules.
 
 ### Already-matching behaviour
 
@@ -606,6 +612,8 @@ Triggered reminders support:
 For `every_trigger`, `while_awaiting_acknowledgement` controls whether a new trigger is skipped while an older occurrence still needs dismissal or whether a new occurrence may be delivered.
 
 Cooldown, start availability, expiry, duration matching, and already-matching behaviour are available under Advanced options.
+
+A timed snooze after a trigger delivery repeats the alert without another event. Choose **Wait for next trigger** to re-arm it instead. Before the first delivery, a timed snooze silences trigger matches until that time. A trigger’s expiry ends new activations and outstanding timed snoozes. You can still dismiss a notification delivered before expiry.
 
 ## Triggered reminder actions
 

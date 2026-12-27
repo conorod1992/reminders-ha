@@ -44,6 +44,7 @@ from .recurrence import (
 from .services import (
     _parse_datetime,
     _policy_from_data,
+    _recurrence_edits,
     _recurrence_from_data,
     _source_from_data,
 )
@@ -363,6 +364,8 @@ UPDATE_SCHEMA: dict[Any, Any] = {
     ),
     vol.Optional("due"): cv.string,
     vol.Optional("user_id"): cv.string,
+    vol.Optional("repeat_schedule"): cv.boolean,
+    vol.Optional("restore_schedule"): cv.boolean,
     vol.Optional("first_reminder"): cv.string,
     vol.Optional("frequency"): vol.In(tuple(RecurrenceFrequency)),
     vol.Optional("interval"): vol.All(vol.Coerce(int), vol.Range(min=1)),
@@ -475,23 +478,7 @@ async def websocket_update(
     }
     if policy_keys.intersection(msg):
         changes["delivery_policy"] = _policy_from_data(msg)
-    recurrence_keys = {
-        "first_reminder",
-        "frequency",
-        "interval",
-        "weekdays",
-        "day_of_month",
-        "timezone",
-        "monthly_mode",
-        "monthly_weekday",
-        "monthly_week",
-        "end_date",
-        "occurrence_count",
-    }
-    if recurrence_keys.intersection(msg):
-        if reminder.recurrence is None:
-            raise HomeAssistantError("Recurrence fields require a recurring reminder")
-        changes["recurrence"] = _recurrence_from_data(hass, msg, reminder.recurrence)
+    changes.update(_recurrence_edits(hass, msg, reminder))
     updated = await manager.async_update(
         reminder.id, expected_user_id=reminder.user_id, **changes
     )
@@ -587,29 +574,16 @@ async def websocket_snooze(
         )
     manager = _manager(hass)
     reminder = await async_get_authorized(manager, connection.user, msg["reminder_id"])
-    if msg.get("occurrence_id"):
-        if msg.get("wait_for_next_trigger"):
-            raise HomeAssistantError("An occurrence snooze requires a time")
-        duration = (
-            timedelta(seconds=msg["duration_seconds"])
-            if "duration_seconds" in msg
-            else _parse_datetime(hass, msg["due"]) - dt_util.utcnow()
-        )
-        updated = await manager.async_snooze_occurrence(
-            reminder.id,
-            msg["occurrence_id"],
-            duration,
-            expected_user_id=reminder.user_id,
-        )
-        if updated is None:
-            raise HomeAssistantError("Occurrence is no longer available to snooze")
-    elif msg.get("wait_for_next_trigger"):
+    if msg.get("wait_for_next_trigger"):
+        if any(key in msg for key in ("occurrence_id", "due", "duration_seconds")):
+            raise HomeAssistantError("Wait for next trigger cannot also snooze a time")
         updated = await manager.async_wait_for_next_trigger(
             reminder.id, expected_user_id=reminder.user_id
         )
     else:
         updated = await manager.async_snooze(
             reminder.id,
+            occurrence_id=msg.get("occurrence_id"),
             expected_user_id=reminder.user_id,
             due=_parse_datetime(hass, msg["due"]) if "due" in msg else None,
             duration=(

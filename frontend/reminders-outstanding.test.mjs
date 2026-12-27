@@ -42,6 +42,7 @@ function makePanel() {
   panel._preferences = { default_delivery_policy: { channels: ["persistent_notification"] } };
   panel._formatDate = (value) => value;
   panel._complete = async (_r, id) => { panel.doneId = id; };
+  panel._openSnooze = (_r, id) => { panel.snoozeId = id; };
   panel._acknowledge = async (_r, id) => { panel.dismissId = id; };
   return panel;
 }
@@ -73,7 +74,7 @@ test("multiple unresolved recurring occurrences expose dated, targeted buttons",
   const card = panel._reminderCard(reminder(past));
   const body = card.children[1];
   const primaryActions = card.children[2].children.filter((node) => node.tag === "button");
-  assert.deepEqual(primaryActions.map((node) => node.textContent), ["Done now", "Snooze"]);
+  assert.deepEqual(primaryActions.map((node) => node.textContent), ["Done now"]);
   const details = body.children.find((node) => node.className === "outstanding-occurrences");
   assert.ok(details);
   assert.equal(details.children[0].textContent, "2 outstanding occurrences");
@@ -81,6 +82,8 @@ test("multiple unresolved recurring occurrences expose dated, targeted buttons",
   assert.equal(firstRow.children[0].textContent, "2026-10-02T12:00:00Z");
   await firstRow.children[1].children.find((button) => button.textContent === "Done").onclick();
   assert.equal(panel.doneId, "previous-2");
+  firstRow.children[1].children.find((button) => button.textContent === "Snooze").onclick();
+  assert.equal(panel.snoozeId, "previous-2");
   const secondRow = details.children[2];
   await secondRow.children[1].children.find((button) => button.textContent === "Dismiss").onclick();
   assert.equal(panel.dismissId, "previous-1");

@@ -369,6 +369,16 @@ update:
     reminder_id: *reminder_id
     title: *title
     message: *message
+    repeat_schedule:
+      name: Repeat this reminder
+      description: To start repeating, provide the frequency and first reminder. To stop, turn this off and provide a new due time.
+      selector:
+        boolean:
+    restore_schedule:
+      name: Restore original time
+      description: Undo a snooze on the current scheduled reminder.
+      selector:
+        boolean:
     due:
       name: New due time
       description: One-time reminders only.
@@ -470,6 +480,11 @@ snooze:
   description: Moves the active occurrence to a later time, or rearms a triggered reminder for its next trigger.
   fields:
     reminder_id: *reminder_id
+    occurrence_id:
+      name: Occurrence ID
+      description: Select a delivered notification when several are outstanding.
+      selector:
+        text:
     due:
       name: New due time
       description: Exact snooze time. Do not also provide Duration or Wait for next trigger.

@@ -75,6 +75,7 @@ async def async_update_native_scheduled(
             "due",
             "delivery_policy",
             "user_id",
+            "restore_schedule",
             "recurrence",
             "acknowledgement_policy",
             "quiet_hours_policy",

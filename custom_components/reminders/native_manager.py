@@ -635,6 +635,7 @@ class NativeReminderManager(ReminderManager):
                 return "inactive"
             occurrence = _automatic_completion_occurrence(current)
             if occurrence is None or occurrence.status not in {
+                OccurrenceStatus.DELIVERED,
                 OccurrenceStatus.SCHEDULED,
                 OccurrenceStatus.WAITING_FOR_CONTEXT,
                 OccurrenceStatus.DELIVERING,

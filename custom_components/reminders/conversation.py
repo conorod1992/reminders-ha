@@ -33,7 +33,12 @@ from .models import (
     WhileAwaitingAcknowledgement,
 )
 from .recurrence import RecurrenceFrequency
-from .services import _parse_datetime, _policy_from_data, _recurrence_from_data
+from .services import (
+    _parse_datetime,
+    _policy_from_data,
+    _recurrence_edits,
+    _recurrence_from_data,
+)
 from .triggers.models import TriggerDefinition
 from .validation import Schema, vol
 
@@ -282,6 +287,8 @@ def _tools() -> list[llm.Tool]:
                             vol.Optional("voice_targets"): vol.All(
                                 cv.ensure_list, [cv.entity_id]
                             ),
+                            vol.Optional("repeat_schedule"): cv.boolean,
+                            vol.Optional("restore_schedule"): cv.boolean,
                             vol.Optional("first_reminder"): cv.string,
                             vol.Optional("frequency"): vol.In(
                                 tuple(RecurrenceFrequency)
@@ -364,6 +371,7 @@ def _tools() -> list[llm.Tool]:
                     Schema(
                         {
                             **TARGET_SCHEMA,
+                            vol.Optional("occurrence_id"): cv.string,
                             vol.Exclusive("due", "when"): cv.string,
                             vol.Exclusive("minutes", "when"): vol.All(
                                 vol.Coerce(int), vol.Range(min=1)
@@ -684,25 +692,7 @@ async def _update(
             changes[key] = (
                 _parse_datetime(hass, args[key]) if args[key] is not None else None
             )
-    recurrence_fields = {
-        "first_reminder",
-        "frequency",
-        "interval",
-        "weekdays",
-        "day_of_month",
-        "monthly_mode",
-        "monthly_weekday",
-        "monthly_week",
-        "end_date",
-        "occurrence_count",
-        "timezone",
-    }
-    if recurrence_fields.intersection(args):
-        if reminder.recurrence is None:
-            raise ReminderValidationError(
-                "Recurrence fields can only update a recurring reminder"
-            )
-        changes["recurrence"] = _recurrence_from_data(hass, args, reminder.recurrence)
+    changes.update(_recurrence_edits(hass, args, reminder))
     delivery_fields = {
         "channels",
         "notify_targets",
@@ -776,6 +766,10 @@ async def _snooze(
     if response is not None:
         return response
     assert reminder is not None
+    if args.get("wait_for_next_trigger") and any(
+        key in args for key in ("occurrence_id", "due", "minutes")
+    ):
+        raise ReminderValidationError("Wait for next trigger cannot also snooze a time")
     if args.get("wait_for_next_trigger"):
         updated = await _manager(hass).async_wait_for_next_trigger(
             reminder.id, expected_user_id=reminder.user_id
@@ -783,6 +777,7 @@ async def _snooze(
     else:
         updated = await _manager(hass).async_snooze(
             reminder.id,
+            occurrence_id=args.get("occurrence_id"),
             expected_user_id=reminder.user_id,
             due=_parse_datetime(hass, args["due"]) if "due" in args else None,
             duration=timedelta(minutes=args["minutes"]) if "minutes" in args else None,

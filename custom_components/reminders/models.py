@@ -619,6 +619,7 @@ class Reminder:
                 ReminderStatus.CANCELLED,
                 ReminderStatus.DELIVERED,
                 ReminderStatus.ACKNOWLEDGED,
+                ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
                 ReminderStatus.FAILED,
                 ReminderStatus.DELIVERING,
                 ReminderStatus.WAITING_FOR_CONTEXT,
