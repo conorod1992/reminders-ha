@@ -11,6 +11,7 @@ from typing import Any
 from homeassistant.core import Context
 from homeassistant.util import dt as dt_util
 
+from .history import attention_reason
 from .manager import (
     ReminderManager,
     ReminderValidationError,
@@ -81,7 +82,7 @@ class NativeReminderManager(ReminderManager):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._native_runtime = NativeAutomationRuntime(
-            self._hass, self._async_native_trigger_callback
+            self._hass, self._async_native_trigger_callback, self._native_health_changed
         )
         self._native_change_unsub: Callable[[], None] | None = self.async_subscribe(
             self._native_changed
@@ -666,6 +667,19 @@ class NativeReminderManager(ReminderManager):
             updated, "automatically_completed", occurrence_id=completed.id
         )
         return "completed"
+
+    def summary(self) -> tuple[datetime | None, int]:
+        """An opt-in household total, with one count per Attention card."""
+        return min(self._delivery_deadlines(), default=None), sum(
+            attention_reason(item) is not None
+            or bool(self.native_failure_roles(item.id))
+            for item in self._reminders.values()
+        )
+
+    def _native_health_changed(self, reminder_id: str) -> None:
+        if not self._unloaded and (reminder := self._reminders.get(reminder_id)):
+            # An attachment retry can change Attention without changing storage.
+            self._notify_changed({reminder.user_id}, skip=self._native_changed)
 
     def _native_changed(self, _owners: frozenset[str]) -> None:
         if self._unloaded:

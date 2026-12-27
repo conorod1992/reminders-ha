@@ -107,6 +107,8 @@ async def measure(series, depth, directory):
     hass = SimpleNamespace(
         data={},
         state=CoreState.running,
+        loop=asyncio.get_running_loop(),
+        bus=SimpleNamespace(async_listen_once=lambda *_: lambda: None),
         config=SimpleNamespace(
             config_dir=directory, path=lambda *parts: str(Path(directory, *parts))
         ),
@@ -137,6 +139,26 @@ async def measure(series, depth, directory):
     path = Path(store.path)
     raw = await asyncio.to_thread(path.read_bytes)
     result["bytes"] = len(raw)
+    files = await asyncio.to_thread(
+        lambda: list(path.with_name("reminders.history").glob("*.json"))
+    )
+    result["history_files"] = len(files)
+    result["history_bytes"] = await asyncio.to_thread(
+        lambda: sum(p.stat().st_size for p in files)
+    )
+    loaded = await ReminderStore(hass).async_load()
+    assert loaded is not None
+    assert loaded == manager._snapshot()
+    if files:
+        assert len(files) == series
+        before = await asyncio.to_thread(
+            lambda: {p: p.stat().st_mtime_ns for p in files}
+        )
+        await update(6)
+        assert before == await asyncio.to_thread(
+            lambda: {p: p.stat().st_mtime_ns for p in files}
+        )
+        assert await ReminderStore(hass).async_load() == manager._snapshot()
     content = json.loads(raw)["data"]
     assert content["reminders"]["0"]["title"] == "Changed 5"
     assert len(content["reminders"]) == series

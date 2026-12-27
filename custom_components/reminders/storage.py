@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
 from homeassistant.core import CoreState, HomeAssistant
@@ -21,6 +22,7 @@ from .const import (
     STORAGE_MINOR_VERSION,
     STORAGE_VERSION,
 )
+from .history_storage import HistoryFiles
 from .models import (
     ActivationType,
     Occurrence,
@@ -39,6 +41,7 @@ class StoredData(TypedDict):
 
     reminders: dict[str, dict[str, Any]]
     users: dict[str, dict[str, Any]]
+    history_files: NotRequired[dict[str, str]]
     quarantine: NotRequired[list[dict[str, Any]]]
 
 
@@ -72,6 +75,7 @@ def _check_collections(data: Any) -> None:
             for key in ("reminders", "users")
         )
         or not isinstance(data.get("quarantine", []), list)
+        or not isinstance(data.get("history_files", {}), dict)
     ):
         raise HomeAssistantError(
             "Invalid Reminders storage layout. Restore a backup before editing."
@@ -153,6 +157,7 @@ class ReminderStore(DurableStore[StoredData]):
         )
         self._last_requested_data: StoredData | None = None
         self._quarantine: list[dict[str, Any]] = []
+        self._history = HistoryFiles(Path(self.path).with_name(f"{DOMAIN}.history"))
 
     async def async_load(self) -> StoredData | None:
         """Load storage and remember the latest logical state."""
@@ -161,6 +166,18 @@ class ReminderStore(DurableStore[StoredData]):
             _check_collections(data)
             self._quarantine = list(data.get("quarantine", []))
             normalized = _normalize_storage(data)
+            if references := data.get("history_files"):
+                (
+                    normalized["reminders"],
+                    failed,
+                ) = await self.hass.async_add_executor_job(
+                    self._history.restore, normalized["reminders"], references
+                )
+                if failed:
+                    self._quarantine.append({"history_files": failed})
+            # An unreadable reference might be the only remaining link to a
+            # valid file. Never infer orphanhood from a damaged manifest.
+            self._history.scan_due = not self._quarantine
             if self._quarantine:
                 normalized["quarantine"] = self._quarantine
             data = normalized
@@ -209,6 +226,48 @@ class ReminderStore(DurableStore[StoredData]):
             self._last_requested_data = previous
             raise
 
+    async def _async_write_data(self, data: dict[str, Any]) -> None:
+        """Commit live state and history together, including delayed writes."""
+        logical: StoredData = data["data"]
+        if not isinstance(logical.get("reminders"), dict):
+            await super()._async_write_data(data)
+            return
+        previous = self._history.committed
+        try:
+            active, staged = await self.hass.async_add_executor_job(
+                self._history.stage, logical["reminders"]
+            )
+            physical: StoredData = {**logical, "reminders": active}
+            refs = {key: entry.digest for key, entry in staged.items()}
+            if refs:
+                physical["history_files"] = refs
+            await super()._async_write_data({**data, "data": physical})
+        except Exception:
+            if previous:
+                self._history.scan_due = True
+            raise
+        self._history.committed = staged
+        # No failure after the atomic replacement may roll back runtime state.
+        try:
+            keep = set(refs.values())
+            if logical.get("quarantine"):
+                self._history.scan_due = False
+            for group in logical.get("quarantine", []):
+                if isinstance(group, dict) and isinstance(
+                    group.get("history_files"), dict
+                ):
+                    keep.update(
+                        v for v in group["history_files"].values() if isinstance(v, str)
+                    )
+            retired = {entry.digest for entry in previous.values()} - keep
+            if retired or self._history.scan_due:
+                await self.hass.async_add_executor_job(
+                    self._history.collect, keep, retired
+                )
+        except Exception:
+            self._history.scan_due = True
+            _LOGGER.warning("Unable to remove unused reminder history", exc_info=True)
+
     def _latest_requested_data(self) -> StoredData:
         """Return the most recent state for a delayed write."""
         assert self._last_requested_data is not None
@@ -222,8 +281,14 @@ class ReminderStore(DurableStore[StoredData]):
         self, old_major_version: int, old_minor_version: int, old_data: Any
     ) -> StoredData:
         """Migrate old storage versions."""
+        if old_major_version == STORAGE_VERSION:
+            # HA falls back to re-saving unknown minor versions as-is on a
+            # NotImplementedError. A split document must never take that path.
+            raise HomeAssistantError("Unsupported Reminders storage layout")
         if old_major_version == 1:
             _check_collections(old_data)
+            if "history_files" in old_data:
+                raise HomeAssistantError("Unexpected history in legacy storage")
             normalized = _normalize_storage(old_data)
             if old_data.get("quarantine"):
                 normalized["quarantine"] = old_data["quarantine"]

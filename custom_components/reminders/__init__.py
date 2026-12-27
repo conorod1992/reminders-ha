@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
@@ -34,6 +35,7 @@ from .websocket_registration import async_register_websocket_api
 
 RemindersConfigEntry = ConfigEntry[InteropReminderManager]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+PLATFORMS = (Platform.SENSOR,)
 PERSISTENT_CLEANUP_DATA = f"{DOMAIN}_persistent_cleanup_unsub"
 
 
@@ -64,14 +66,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         ]
     )
     manager = InteropReminderManager(hass, ReminderStore(hass), dispatcher)
+    forwarding = False
     try:
         await manager.async_load()
         await cleanup.async_reconcile(manager._reminders)
+        entry.runtime_data = manager
+        forwarding = True
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         await async_register_frontend(hass)
     except BaseException as err:
         # async_load can install listeners and timers before later recovery work
         # fails. Always tear down that partial runtime and preserve the original
         # setup exception.
+        if forwarding:
+            with suppress(BaseException):
+                await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         cleanup_unsub()
         await cleanup.async_stop()
         hass.data.pop(PERSISTENT_CLEANUP_DATA, None)
@@ -81,7 +90,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         if isinstance(err, (OSError, WriteError)):
             raise ConfigEntryNotReady("Reminders storage is unavailable") from err
         raise
-    entry.runtime_data = manager
     hass.data[DOMAIN] = manager
     async_bind_panel_subscriptions(hass, manager)
     return True
@@ -89,6 +97,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
 
 async def async_unload_entry(hass: HomeAssistant, entry: RemindersConfigEntry) -> bool:
     """Unload a Reminders config entry."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     unsubscribe = hass.data.pop(PERSISTENT_CLEANUP_DATA, None)
     if unsubscribe is not None:
         unsubscribe()

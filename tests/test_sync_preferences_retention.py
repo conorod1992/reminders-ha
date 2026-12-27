@@ -237,3 +237,36 @@ async def test_service_preserves_omitted_quiet_and_retention_fields(env):
     assert updated == {**original, "require_acknowledgement": True}
     cleared = await save(quiet_hours_channels=[])
     assert cleared["quiet_hours_channels"] == []
+
+
+async def test_settings_only_service_preserves_targets_and_external_replay_key(env):
+    async def save(**fields):
+        result = await env.hass.services.async_call(
+            "reminders", "set_user_preferences", fields
+        )
+        return result["preferences"]
+
+    item = await env.upsert(NOW)
+    await env.manager.async_complete(item["id"])
+    env.clock.now += 10 * DAY
+    original = await save(
+        channels=["phone", "voice"],
+        notify_targets=["notify.example"],
+        mobile_app_services=["notify.mobile_app_real"],
+        voice_targets=["assist_satellite.test"],
+    )
+    changed = await save(
+        quiet_hours_hold=True, remove_finished_one_time=True, history_retention_days=1
+    )
+    assert changed == {
+        **original,
+        "quiet_hours_hold": True,
+        "remove_finished_one_time": True,
+        "history_retention_days": 1,
+    }
+    assert (await env.upsert(NOW))["id"] == item["id"]
+    cleared = await save(mobile_app_services=[])
+    assert cleared["default_delivery_policy"] == {
+        **original["default_delivery_policy"],
+        "mobile_app_services": [],
+    }

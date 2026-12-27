@@ -278,16 +278,10 @@ SNOOZE_SCHEMA = vol.All(
 PREFERENCES_SCHEMA = Schema(
     {
         vol.Optional("user_id"): cv.string,
-        vol.Required("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("mobile_app_services", default=[]): vol.All(
-            cv.ensure_list, [cv.string]
-        ),
-        vol.Optional("voice_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
+        vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
+        vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+        vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
         vol.Optional("require_acknowledgement"): cv.boolean,
         vol.Optional("history_retention_days"): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=3650)
@@ -295,6 +289,7 @@ PREFERENCES_SCHEMA = Schema(
         vol.Optional("history_max_occurrences"): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=5000)
         ),
+        vol.Optional("remove_finished_one_time"): cv.boolean,
         vol.Optional("quiet_hours_enabled"): cv.boolean,
         vol.Optional("quiet_hours_hold"): cv.boolean,
         vol.Optional("quiet_hours_start"): cv.time,
@@ -574,30 +569,9 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def set_preferences(call: ServiceCall) -> ServiceResponse:
         manager = _manager(hass)
         user_id = await _resolve_user(hass, call, call.data.get("user_id"))
-        policy = DeliveryPolicy(
-            channels=tuple(call.data["channels"]),
-            notify_targets=tuple(call.data["notify_targets"]),
-            mobile_app_services=tuple(call.data["mobile_app_services"]),
-            voice_targets=tuple(call.data["voice_targets"]),
-        )
         preferences = await manager.async_set_user_preferences(
             user_id,
-            policy,
-            **{
-                key: call.data[key]
-                for key in (
-                    "require_acknowledgement",
-                    "history_retention_days",
-                    "history_max_occurrences",
-                    "quiet_hours_enabled",
-                    "quiet_hours_hold",
-                    "quiet_hours_start",
-                    "quiet_hours_end",
-                    "quiet_hours_channels",
-                    "quiet_hours_fallback_channels",
-                )
-                if key in call.data
-            },
+            **{key: value for key, value in call.data.items() if key != "user_id"},
         )
         if not call.return_response:
             return None

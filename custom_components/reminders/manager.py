@@ -8,7 +8,7 @@ import re
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache, partial
 from typing import Any
@@ -29,7 +29,7 @@ from .const import (
     SUPPORTED_CHANNELS,
 )
 from .delivery import DeliveryDispatcher, DeliveryResult
-from .history import history_page, one_time_schedule, prune_history
+from .history import finished_cleanup_at, history_page, one_time_schedule, prune_history
 from .models import (
     AcknowledgementPolicy,
     ActivationType,
@@ -2581,10 +2581,28 @@ class ReminderManager:
     async def async_set_user_preferences(
         self,
         user_id: str,
-        policy: DeliveryPolicy,
+        policy: DeliveryPolicy | None = None,
         **changes: Any,
     ) -> UserPreferences:
-        """Durably set live defaults for one HA user."""
+        """Patch only supplied fields, including individual delivery destinations."""
+        base = self._users.get(user_id, UserPreferences()).default_delivery_policy
+        fields = {
+            key: tuple(changes.pop(key))
+            for key in (
+                "channels",
+                "notify_targets",
+                "mobile_app_services",
+                "voice_targets",
+            )
+            if key in changes
+        }
+        if policy is not None and fields:
+            raise ReminderValidationError(
+                "Specify a policy or individual delivery fields"
+            )
+        partial = policy is None
+        if policy is None:
+            policy = replace(base, **fields)
         _validate_policy(policy)
         try:
             await async_validate_delivery_policy_permission(self._hass, user_id, policy)
@@ -2595,6 +2613,7 @@ class ReminderManager:
             "configured",
             "history_retention_days",
             "history_max_occurrences",
+            "remove_finished_one_time",
             "quiet_hours_enabled",
             "quiet_hours_hold",
             "quiet_hours_start",
@@ -2607,6 +2626,10 @@ class ReminderManager:
             raise ReminderValidationError(f"Unsupported preferences: {sorted(unknown)}")
         async with self._lock:
             current = self._users.get(user_id, UserPreferences())
+            if partial and current.default_delivery_policy != base:
+                raise ReminderValidationError(
+                    "Delivery settings changed during validation. Retry."
+                )
             preferences = UserPreferences(
                 default_delivery_policy=policy,
                 require_acknowledgement=bool(
@@ -2625,6 +2648,10 @@ class ReminderManager:
                         "history_max_occurrences", current.history_max_occurrences
                     )
                 ),
+                remove_finished_one_time=changes.get(
+                    "remove_finished_one_time", current.remove_finished_one_time
+                )
+                is True,
                 quiet_hours_enabled=bool(
                     changes.get("quiet_hours_enabled", current.quiet_hours_enabled)
                 ),
@@ -2650,10 +2677,51 @@ class ReminderManager:
             _validate_preferences(preferences)
             users = dict(self._users)
             users[user_id] = preferences
-            await self._async_persist_state(self._reminders, users)
+            expired = self._finished_one_time(dt_util.utcnow(), users, user_id=user_id)
+            candidate = {k: v for k, v in self._reminders.items() if k not in expired}
+            await self._async_persist_state(candidate, users)
             self._reschedule(force=True)
+        await self._async_finish_cleanup(expired)
         self._notify_changed({user_id})
         return preferences
+
+    def _finished_one_time(
+        self,
+        now: datetime,
+        users: dict[str, UserPreferences],
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Reminder]:
+        return {
+            key: item
+            for key, item in self._reminders.items()
+            if (user_id is None or item.user_id == user_id)
+            and (deadline := finished_cleanup_at(item, users.get(item.user_id)))
+            is not None
+            and deadline <= now
+        }
+
+    async def _async_finish_cleanup(self, expired: dict[str, Reminder]) -> None:
+        if not expired:
+            return
+        for key in expired:
+            self._cancel_trigger_duration_timers(key)
+        await self._trigger_registry.async_sync(self._reminders.values())
+        for item in expired.values():
+            self._fire_lifecycle_event(item, "deleted")
+
+    async def _async_cleanup_finished(self, now: datetime) -> None:
+        if not any(user.remove_finished_one_time for user in self._users.values()):
+            return
+        async with self._lock:
+            expired = self._finished_one_time(now, self._users)
+            if not expired:
+                return
+            candidate = {k: v for k, v in self._reminders.items() if k not in expired}
+            await self._async_persist_state(candidate, self._users)
+            self._reschedule(force=True)
+        await self._async_finish_cleanup(expired)
+        self._notify_changed({item.user_id for item in expired.values()})
 
     async def async_get_user_preferences(self, user_id: str) -> UserPreferences:
         """Return a user's preferences or reliable fallback."""
@@ -2722,6 +2790,7 @@ class ReminderManager:
     ) -> None:
         """Claim and process every reminder due at the effective current time."""
         effective_now = _normalize_due(effective_now)
+        await self._async_cleanup_finished(effective_now)
         await self._async_process_trigger_temporal(effective_now)
         await self._async_process_occurrence_expiry(effective_now)
         reserved: set[tuple[str, str]] = set()
@@ -3580,31 +3649,53 @@ class ReminderManager:
         if self._scheduled_for is None or candidate < self._scheduled_for:
             self._reschedule(force=True)
 
+    def _delivery_deadlines(self) -> Iterator[datetime]:
+        """Actual scheduled sends, excluding maintenance and expiry timers."""
+        for when, (key, occurrence_id), snooze in self._secondary_deadlines():
+            reminder = self._reminders[key]
+            if (
+                snooze
+                and reminder.activation_type is ActivationType.TRIGGER
+                and reminder.expires_at is not None
+                and when >= reminder.expires_at
+                and (row := _find_occurrence(reminder, occurrence_id)) is not None
+                and not row.retry_delivery
+            ):
+                continue
+            yield when
+        for reminder in self._reminders.values():
+            if reminder.paused or reminder.due is None:
+                continue
+            if (
+                reminder.activation_type is ActivationType.TIME
+                and reminder.status is ReminderStatus.PENDING
+            ) or (
+                reminder.status is ReminderStatus.WAITING_FOR_TRIGGER
+                and reminder.pending_trigger_delivery
+                and (
+                    reminder.expires_at is None
+                    or reminder.due < reminder.expires_at
+                    or _retrying_delivery(reminder)
+                )
+            ):
+                yield reminder.due
+
     def _timer_deadlines(self) -> list[datetime]:
         """Collect actionable work, excluding already claimed or reserved jobs."""
-        candidates = [when for when, _, _ in self._secondary_deadlines()]
+        candidates = list(self._delivery_deadlines())
         for reminder in self._reminders.values():
+            if deadline := finished_cleanup_at(
+                reminder, self._users.get(reminder.user_id)
+            ):
+                candidates.append(deadline)
             if reminder.paused:
                 continue
             if reminder.status is ReminderStatus.WAITING_FOR_CONTEXT:
                 active = _find_occurrence(reminder, reminder.current_occurrence_id)
                 if active is not None and active.expires_at is not None:
                     candidates.append(active.expires_at)
-            if (
-                reminder.activation_type is ActivationType.TIME
-                and reminder.status is ReminderStatus.PENDING
-                and reminder.due is not None
-            ):
-                candidates.append(reminder.due)
-                continue
             if reminder.activation_type is not ActivationType.TRIGGER:
                 continue
-            if (
-                reminder.status is ReminderStatus.WAITING_FOR_TRIGGER
-                and reminder.pending_trigger_delivery
-                and reminder.due is not None
-            ):
-                candidates.append(reminder.due)
             if (
                 reminder.status is ReminderStatus.INACTIVE_BEFORE_AVAILABLE_FROM
                 and reminder.available_from is not None
@@ -3813,10 +3904,17 @@ class ReminderManager:
     def _snapshot(self) -> StoredData:
         return serialize_storage(dict(self._reminders), dict(self._users))
 
-    def _notify_changed(self, user_ids: set[str]) -> None:
+    def _notify_changed(
+        self,
+        user_ids: set[str],
+        *,
+        skip: Callable[[frozenset[str]], None] | None = None,
+    ) -> None:
         """Notify API subscribers without exposing reminder data."""
         owners = frozenset(user_ids)
         for listener in tuple(self._listeners):
+            if listener == skip:
+                continue
             try:
                 listener(owners)
             except Exception:

@@ -789,16 +789,10 @@ async def websocket_get_preferences(
     {
         vol.Required("type"): f"{COMMAND_PREFIX}set_preferences",
         vol.Optional("user_id"): cv.string,
-        vol.Required("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("mobile_app_services", default=[]): vol.All(
-            cv.ensure_list, [cv.string]
-        ),
-        vol.Optional("voice_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
+        vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
+        vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+        vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
         vol.Optional("require_acknowledgement"): cv.boolean,
         vol.Optional("configured", default=True): cv.boolean,
         vol.Optional("history_retention_days"): vol.All(
@@ -807,6 +801,7 @@ async def websocket_get_preferences(
         vol.Optional("history_max_occurrences"): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=5000)
         ),
+        vol.Optional("remove_finished_one_time"): cv.boolean,
         vol.Optional("quiet_hours_enabled"): cv.boolean,
         vol.Optional("quiet_hours_hold"): cv.boolean,
         vol.Optional("quiet_hours_start"): cv.time,
@@ -827,27 +822,10 @@ async def websocket_set_preferences(
     user_id = await async_resolve_target_user(hass, connection.user, msg.get("user_id"))
     preferences = await _manager(hass).async_set_user_preferences(
         user_id,
-        DeliveryPolicy(
-            channels=tuple(msg["channels"]),
-            notify_targets=tuple(msg["notify_targets"]),
-            mobile_app_services=tuple(msg["mobile_app_services"]),
-            voice_targets=tuple(msg["voice_targets"]),
-        ),
         **{
-            key: msg[key]
-            for key in (
-                "require_acknowledgement",
-                "configured",
-                "history_retention_days",
-                "history_max_occurrences",
-                "quiet_hours_enabled",
-                "quiet_hours_hold",
-                "quiet_hours_start",
-                "quiet_hours_end",
-                "quiet_hours_channels",
-                "quiet_hours_fallback_channels",
-            )
-            if key in msg
+            key: value
+            for key, value in msg.items()
+            if key not in {"id", "type", "user_id"}
         },
     )
     connection.send_result(

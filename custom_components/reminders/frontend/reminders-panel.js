@@ -1342,7 +1342,7 @@ class RemindersManagementPanel extends HTMLElement {
   async _openPreferences(firstRun) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     let target = this._hass.user.id;
-    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><label><span><input type="checkbox" name="quiet_hold"> Hold until quiet hours end</span><span class="hint">If any channel is quiet, send the whole reminder later. Leave off to use the fallback channels.</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
+    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><label><span><input type="checkbox" name="quiet_hold"> Hold until quiet hours end</span><span class="hint">If any channel is quiet, send the whole reminder later. Leave off to use the fallback channels.</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div><label><span><input type="checkbox" name="remove_finished"> Remove finished one-time reminders after the history period</span><span class="hint">Keeps repeating, triggered and externally managed reminders, failed deliveries and any alerts that still need action.</span></label></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
     if (this._hass.user.is_admin && !firstRun) {
       const label = document.createElement("label"); label.textContent = "Preferences for";
       const select = this._userSelect(target); label.append(select); dialog.querySelector("#preference-user").append(label);
@@ -1422,6 +1422,7 @@ class RemindersManagementPanel extends HTMLElement {
     dialog.querySelector("[name=quiet_end]").value = prefs.quiet_hours_end;
     dialog.querySelector("[name=retention_days]").value = prefs.history_retention_days;
     dialog.querySelector("[name=retention_count]").value = prefs.history_max_occurrences;
+    dialog.querySelector("[name=remove_finished]").checked = Boolean(prefs.remove_finished_one_time);
   }
 
   _preferencesPayload(dialog, target) {
@@ -1439,6 +1440,7 @@ class RemindersManagementPanel extends HTMLElement {
       quiet_hours_end: dialog.querySelector("[name=quiet_end]").value,
       history_retention_days: Number(dialog.querySelector("[name=retention_days]").value),
       history_max_occurrences: Number(dialog.querySelector("[name=retention_count]").value),
+      remove_finished_one_time: dialog.querySelector("[name=remove_finished]").checked,
     };
   }
 
@@ -1456,10 +1458,15 @@ class RemindersManagementPanel extends HTMLElement {
       const payload = useDefaults
         ? { user_id: target, ...original.default_delivery_policy, configured: true }
         : this._preferencesPayload(dialog, target);
-      if (!useDefaults && original && (
-        payload.history_retention_days < original.history_retention_days
-        || payload.history_max_occurrences < original.history_max_occurrences
-      ) && !globalThis.confirm("Reducing history limits can permanently remove older occurrences when you save. Continue?")) return false;
+      if (!useDefaults && original) {
+        const shorter = payload.history_retention_days < original.history_retention_days;
+        const removeFinished = payload.remove_finished_one_time && (!original.remove_finished_one_time || shorter);
+        const reduceHistory = shorter || payload.history_max_occurrences < original.history_max_occurrences;
+        const warning = removeFinished
+          ? "Saving can permanently remove finished one-time reminders and older history now and in the future. Continue?"
+          : "Reducing history limits can permanently remove older occurrences when you save. Continue?";
+        if ((removeFinished || reduceHistory) && !globalThis.confirm(warning)) return false;
+      }
       const result = await this._call("set_preferences", payload);
       if (!current()) return false;
       if (target === this._hass.user.id) this._preferences = result.preferences;

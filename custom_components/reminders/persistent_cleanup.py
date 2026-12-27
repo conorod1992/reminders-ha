@@ -11,7 +11,8 @@ from typing import Any
 
 from homeassistant.core import Event, HomeAssistant, callback
 
-from .const import DOMAIN, LIFECYCLE_EVENT
+from .const import CHANNEL_PERSISTENT_NOTIFICATION, DOMAIN, LIFECYCLE_EVENT
+from .history import is_outstanding
 from .mobile_cleanup import MobileReceipt
 from .models import OccurrenceStatus, Reminder
 from .storage import DurableStore
@@ -112,6 +113,7 @@ class PersistentCleanupCoordinator:
         self._mobile_task: asyncio.Task[None] | None = None
         self._committed: Mapping[str, Reminder] | None = None
         self._mobile_dirty = False
+        self._events: set[asyncio.Task[None]] = set()
 
     async def async_load(self) -> None:
         """Restore durable notification IDs and unfinished cleanup intents."""
@@ -203,6 +205,8 @@ class PersistentCleanupCoordinator:
 
     async def async_stop(self) -> None:
         """Leave unresolved cleanup in durable storage for the next load."""
+        if self._events:
+            await asyncio.gather(*tuple(self._events), return_exceptions=True)
         self._committed = None
         if self._mobile_task is not None:
             self._mobile_task.cancel()
@@ -248,12 +252,48 @@ class PersistentCleanupCoordinator:
             self._pending.update(additions)
             await self._async_save_locked()
 
+    @callback
+    def track_event(self, task: asyncio.Task[None]) -> None:
+        """Drain writes to the cleanup store before a replacement runtime starts."""
+        self._events.add(task)
+        task.add_done_callback(self._events.discard)
+
+    async def _async_dismiss_superseded(self, reminder_id: str) -> None:
+        """Keep the latest passive alert. Never combine actionable dates."""
+        if self._committed is None or not (
+            reminder := self._committed.get(reminder_id)
+        ):
+            return
+        superseded = _superseded_passive_ids(reminder)
+        retained = {item.id for item in reminder.occurrence_history}
+        selected = {
+            notification_id: entry
+            for notification_id, entry in self._tracked.items()
+            if entry.reminder_id == reminder_id
+            and entry.occurrence_id is not None
+            and (
+                entry.occurrence_id in superseded or entry.occurrence_id not in retained
+            )
+        }
+        succeeded = await _async_dismiss_ids(self._hass, reminder_id, set(selected))
+        if not succeeded:
+            return
+        async with self._lock:
+            for notification_id in succeeded:
+                if self._tracked.get(notification_id) is selected[notification_id]:
+                    self._tracked.pop(notification_id)
+                    _untrack_volatile(self._hass, reminder_id, notification_id)
+            await self._async_save_locked()
+
     async def async_handle_lifecycle(self, data: Mapping[str, Any]) -> None:
         """Apply a committed lifecycle cleanup, retaining in-flight barriers."""
         action = data.get("action")
         reminder_id = data.get("reminder_id")
         occurrence_id = data.get("occurrence_id")
         occurrence_ids = data.get("occurrence_ids", ())
+        if action == "delivered" and isinstance(reminder_id, str):
+            await self._async_dismiss_superseded(reminder_id)
+            return
         if action not in _DISMISS_ACTIONS or not isinstance(reminder_id, str):
             return
         occurrence = occurrence_id if isinstance(occurrence_id, str) else None
@@ -364,9 +404,16 @@ class PersistentCleanupCoordinator:
                 dismiss[notification_id] = intent.reminder_id
             else:
                 stale.add(notification_id)
+        superseded: dict[str, set[str]] = {}
         for notification_id, tracked in tracked_snapshot.items():
             reminder = reminders.get(tracked.reminder_id)
-            if reminder is None or _tracked_notification_is_resolved(tracked, reminder):
+            if reminder is not None and reminder.id not in superseded:
+                superseded[reminder.id] = _superseded_passive_ids(reminder)
+            if (
+                reminder is None
+                or tracked.occurrence_id in superseded[reminder.id]
+                or _tracked_notification_is_resolved(tracked, reminder)
+            ):
                 dismiss.setdefault(notification_id, tracked.reminder_id)
         succeeded: set[str] = set()
         for reminder_id in set(dismiss.values()):
@@ -574,9 +621,13 @@ def async_register_persistent_cleanup(hass: HomeAssistant) -> Callable[[], None]
         reminder_id = event.data.get("reminder_id")
         occurrence_id = event.data.get("occurrence_id")
         occurrence_ids = event.data.get("occurrence_ids", ())
-        if action not in _DISMISS_ACTIONS or not isinstance(reminder_id, str):
+        if not isinstance(reminder_id, str):
             return
         coordinator = _coordinator(hass)
+        if action not in _DISMISS_ACTIONS and not (
+            action == "delivered" and coordinator is not None
+        ):
+            return
         if coordinator is not None:
             coroutine = coordinator.async_handle_lifecycle(event.data)
         else:
@@ -592,10 +643,12 @@ def async_register_persistent_cleanup(hass: HomeAssistant) -> Callable[[], None]
                 occurrence_ids=known_occurrence_ids,
                 dismiss_all=action == "deleted",
             )
-        hass.async_create_task(
+        task = hass.async_create_task(
             coroutine,
             f"reminders dismiss persistent notification {reminder_id}",
         )
+        if coordinator is not None:
+            coordinator.track_event(task)
 
     return hass.bus.async_listen(LIFECYCLE_EVENT, lifecycle_event)
 
@@ -670,6 +723,21 @@ def _intent_committed(
         None,
     )
     return occurrence is None or occurrence.status in _TERMINAL_OCCURRENCE_STATUSES
+
+
+def _superseded_passive_ids(reminder: Reminder) -> set[str]:
+    """Only newer successful HA notifications can supersede passive alerts."""
+    delivered = [
+        item
+        for item in reminder.occurrence_history
+        if item.status is OccurrenceStatus.DELIVERED
+        and CHANNEL_PERSISTENT_NOTIFICATION in item.succeeded_channels
+        and not is_outstanding(reminder, item)
+    ]
+    if len(delivered) < 2:
+        return set()
+    latest = max(reversed(delivered), key=lambda item: item.delivered_at or item.due)
+    return {item.id for item in delivered if item is not latest}
 
 
 def _tracked_notification_is_resolved(

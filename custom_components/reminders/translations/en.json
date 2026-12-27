@@ -28,14 +28,24 @@
       }
     }
   },
+  "entity": {
+    "sensor": {
+      "summary": {
+        "name": "Reminders next due",
+        "state_attributes": {
+          "attention_count": {"name": "Reminders needing attention"}
+        }
+      }
+    }
+  },
   "issues": {
     "storage_write": {
       "title": "Reminders could not save changes",
       "description": "Check free disk space, file permissions and the Home Assistant logs. Retry the edit after correcting the problem. Due reminders may be delayed until a save succeeds."
     },
     "unreadable_records": {
-      "title": "Some reminders or preferences could not be loaded",
-      "description": "The original records are preserved in Reminders storage and excluded from active reminders. Make a backup and follow the storage recovery instructions in the Reminders README."
+      "title": "Some Reminders data could not be loaded",
+      "description": "Some reminders, preferences or saved history are unreadable. Reminders preserves the affected records or history references for recovery. Make a backup and follow the storage recovery instructions in the Reminders README."
     }
   },
   "services": {
@@ -137,9 +147,10 @@
       "name": "Select external reminder action"
     },
     "set_user_preferences": {
-      "description": "Set a user's live delivery, acknowledgement, quiet-hours, and history defaults.",
+      "description": "Updates only the supplied settings. An empty list clears the corresponding destinations.",
       "fields": {
         "channels": {"description": "Default logical channels.", "name": "Channels"},
+        "remove_finished_one_time": {"description": "Permanently remove finished local one-time reminders after the history period. Older reminders may be removed immediately.", "name": "Remove finished one-time reminders"},
         "quiet_hours_hold": {"description": "Delay the whole notification when any of its channels are quiet.", "name": "Hold until quiet hours end"},
         "notify_targets": {"description": "Notify entities for phone delivery.", "name": "Notify targets"},
         "mobile_app_services": {"description": "Explicit Companion App notify services for actions.", "name": "Companion App services"},

@@ -383,6 +383,31 @@ test.describe("disposable preferences", () => {
     } finally { await restore(panel, original); }
   });
 
+  test("removing finished one-time reminders requires explicit confirmation", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      await callReminder(panel, "set_preferences", { remove_finished_one_time: false });
+      await panel.evaluate((element) => element._openPreferences(false));
+      const dialog = panel.locator("dialog");
+      await dialog.locator("details summary").click();
+      const remove = dialog.locator('[name="remove_finished"]');
+      await expect(remove).not.toBeChecked();
+      await remove.check();
+      page.once("dialog", async (prompt) => {
+        expect(prompt.message()).toMatch(/permanently remove finished one-time reminders/);
+        await prompt.dismiss();
+      });
+      await dialog.locator(".save").click();
+      await expect(dialog).toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences.remove_finished_one_time).toBe(false);
+      page.once("dialog", (prompt) => prompt.accept());
+      await dialog.locator(".save").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual({ ...original, remove_finished_one_time: true });
+    } finally { await restore(panel, original); }
+  });
+
   test("Use defaults ignores draft edits and keeps a failed save open for retry", async ({ page }) => {
     const panel = await openReminders(page);
     const original = (await callReminder(panel, "get_preferences")).preferences;
@@ -631,4 +656,60 @@ test("missing notification destinations fail in a delivery test and in history",
     expect(row.delivery_errors).toEqual(result.errors);
     expect(row.delivered_at).toBeNull();
   } finally { await callReminder(panel, "delete", target); }
+});
+
+test("one disabled-by-default household sensor follows changes and reloads without content", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1"
+    || process.env.HA_URL !== "http://localhost:8123", "Disposable server only");
+  const panel = await openReminders(page);
+  const registry = () => panel.evaluate(async (element) =>
+    (await element._hass.callWS({ type: "config/entity_registry/list" }))
+      .filter(item => item.platform === "reminders" && item.entity_id.startsWith("sensor.")));
+  const entries = await registry();
+  expect(entries).toHaveLength(1);
+  expect(entries[0].disabled_by).toBe("integration");
+  const id = entries[0].entity_id;
+  const enable = (enabled) => panel.evaluate((element, data) =>
+    element._hass.callWS({ type: "config/entity_registry/update", ...data }),
+    { entity_id: id, disabled_by: enabled ? null : "user" });
+  const reload = () => panel.evaluate(async (element) => {
+    const path = "config/config_entries/entry";
+    const entry = (await element._hass.callApi("GET", path)).find(item => item.domain === "reminders");
+    await element._hass.callApi("POST", path + "/" + entry.entry_id + "/reload");
+  });
+  const sensor = () => panel.evaluate((element, key) =>
+    element._hass.callApi("GET", "states/" + key), id);
+  const created = [];
+  try {
+    await enable(true);
+    await reload();
+    const before = await sensor();
+    expect(typeof before.attributes.attention_count).toBe("number");
+    const title = "Private sensor example " + Date.now();
+    const due = new Date(Date.now() + 300000).toISOString();
+    const add = async (when) => {
+      const { reminder } = await callReminder(panel, "create", {
+        title, due: when, acknowledgement_policy: "required",
+        delivery_mode: "custom", channels: ["persistent_notification"],
+      });
+      created.push({ reminder_id: reminder.id });
+    };
+    await add(due);
+    await add(new Date(Date.now() - 60000).toISOString());
+    for (const refresh of [false, true]) {
+      if (refresh) await reload();
+      const state = await sensor();
+      expect(state.attributes.attention_count).toBe(before.attributes.attention_count + 1);
+      expect(Math.abs(Date.parse(state.state) - Date.parse(due))).toBeLessThan(1000);
+      expect(JSON.stringify(state)).not.toContain(title);
+      for (const item of created) expect(JSON.stringify(state)).not.toContain(item.reminder_id);
+      expect((await registry()).map(item => item.entity_id)).toEqual([id]);
+    }
+    await callReminder(panel, "acknowledge", created[1]);
+    expect((await sensor()).attributes.attention_count).toBe(before.attributes.attention_count);
+  } finally {
+    for (const target of created) await callReminder(panel, "delete", target);
+    await enable(false);
+    await reload();
+  }
 });

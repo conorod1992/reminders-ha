@@ -541,7 +541,7 @@ external_action:
 
 set_user_preferences:
   name: Set reminder preferences
-  description: Sets one user's live delivery, acknowledgement, history, and quiet-hours defaults.
+  description: Updates only the preferences you supply. Send an empty list to clear destinations.
   fields:
     user_id: *user
     channels: *channels
@@ -551,13 +551,11 @@ set_user_preferences:
     require_acknowledgement:
       name: Keep reminding until dismissed by default
       description: Applied at each occurrence's delivery time when its policy is Use my default.
-      default: false
       selector:
         boolean:
     quiet_hours_enabled:
       name: Enable quiet hours
       description: Suppresses configured channels during the local wall-clock window.
-      default: false
       selector:
         boolean:
     quiet_hours_hold:
@@ -568,20 +566,16 @@ set_user_preferences:
     quiet_hours_start:
       name: Quiet hours start
       description: Local wall-clock start; overnight windows are supported.
-      default: "23:00:00"
       selector:
         time:
     quiet_hours_end:
       name: Quiet hours end
       description: Local wall-clock end.
-      default: "07:00:00"
       selector:
         time:
     quiet_hours_channels:
       name: Suppressed channels
       description: Channels to suppress during quiet hours. Voice is the recommended default.
-      default:
-        - voice
       selector:
         select:
           multiple: true
@@ -592,8 +586,6 @@ set_user_preferences:
     quiet_hours_fallback_channels:
       name: Fallback channels
       description: Channels added when a selected channel is suppressed; persistent notification is the safe default.
-      default:
-        - persistent_notification
       selector:
         select:
           multiple: true
@@ -601,10 +593,14 @@ set_user_preferences:
             - persistent_notification
             - phone
             - voice
+    remove_finished_one_time:
+      name: Remove finished one-time reminders
+      description: Permanently remove finished one-time reminders after the history period. Enabling this can remove older reminders immediately.
+      selector:
+        boolean:
     history_retention_days:
       name: History retention days
       description: Completed occurrence history older than this is removed; awaiting acknowledgement is protected.
-      default: 90
       selector:
         number:
           min: 1
@@ -613,7 +609,6 @@ set_user_preferences:
     history_max_occurrences:
       name: Maximum retained occurrences
       description: Per-reminder count cap in addition to the age limit.
-      default: 250
       selector:
         number:
           min: 10

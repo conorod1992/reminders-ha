@@ -287,6 +287,16 @@ History hides expired entries on read. Reminders prunes saved history at startup
 
 Deleting a reminder also deletes its stored history.
 
+**Remove finished one-time reminders after the history period** is off by default. Enable it in **Preferences → Quiet hours and history** or set `remove_finished_one_time: true` using `reminders.set_user_preferences`. Only local one-time reminders are eligible. The period starts from the most recent edit, delivery or resolution. A scheduled cleanup runs even without new edits. Turning it on or shortening the history period can permanently remove older reminders right away. Repeating, triggered, externally managed and failed reminders stay available, as do outstanding actions.
+
+The preferences action updates only the fields you send. For example, `quiet_hours_enabled: false` works on its own. Supply an empty list to clear an individual destination list. Each enabled phone or voice channel still needs an appropriate target.
+
+### Optional household summary
+
+The **Reminders next due** sensor is disabled by default. Enable it in **Settings → Devices & services → Entities** if you want to use it in a dashboard or automation. Its timestamp is the earliest scheduled send across all owners, including snoozes and follow-ups. The state is unknown when no send is scheduled. Maintenance timers, expiry and triggers still waiting for a match do not supply a date.
+
+The `attention_count` attribute counts reminders in **Needs attention**, once per reminder. The sensor omits titles, messages, owners, IDs, destinations and trigger details. **Everyone with access to the sensor can see household timing and counts.** Home Assistant can record those values when the entity is enabled.
+
 ## Delivery methods
 
 A reminder can use your current delivery defaults or its own custom delivery settings.
@@ -295,7 +305,7 @@ Supported methods are:
 
 ### Home Assistant notification
 
-Uses Home Assistant persistent notifications.
+Uses Home Assistant persistent notifications. For repeated alerts that require no action, only the most recent successful Home Assistant alert stays visible. Reminders keeps individual alerts that still need a response. A failed send to Home Assistant does not replace the previous successful alert.
 
 Technical channel name:
 
@@ -1084,7 +1094,9 @@ Diagnostics deliberately exclude:
 
 ## Storage and migration
 
-Storage schema 1.8 includes:
+**Back up the full Home Assistant configuration before upgrading.** This release migrates the storage format automatically. To roll back to an older version, restore the matching pre-upgrade backup as well. Older versions cannot read the new format.
+
+Storage schema 2.1 includes:
 
 - anchored recurrence patterns and limits
 - per-user delivery, dismissal, history, and quiet-hours preferences
@@ -1096,15 +1108,21 @@ Storage schema 1.8 includes:
 - durable trigger-duration waits
 - external source metadata and native rule configuration
 
-Migration from storage versions 1.0–1.7 preserves compatible reminder data, including IDs, owners, content, due times, recurrence anchors, source metadata, and existing history.
+Migration from storage versions 1.0–1.8 preserves compatible reminder data, including IDs, owners, content, due times, recurrence anchors, source metadata, and existing history.
 
 Migration also supplies conservative defaults for features introduced after older schemas, including acknowledgement, quiet hours, trigger lifecycle state, escalation, mobile actions, and durable trigger-duration tracking.
+
+The main file, `.storage/reminders.storage`, keeps the live schedule, current occurrences, outstanding work and preferences. Older resolved rows from the same reminder can live in a separate file under `.storage/reminders.history/`. A title edit does not rewrite these files. Each changed file is saved before the main file is atomically replaced. Unused files can then be removed. The full history is still available to the panel, actions and conversation tools subject to the same owner and retention rules.
+
+Back up and restore these together with `.storage/reminders.persistent_cleanup`, which tracks notification cleanup. For a manual filesystem copy, stop Home Assistant first.
 
 ### Storage recovery
 
 If Home Assistant reports a Reminders write failure in **Settings → System → Repairs**, check free space, permissions and the logs. Retry any rejected edit after fixing the problem. A successful write to the affected store clears its notice. Overdue work retries with bounded backoff. A temporary I/O failure during setup asks Home Assistant to retry the entry.
 
 If a reminder or preference cannot be parsed, it stays out of the scheduler and the panel. Its raw record remains in the original file until the next save, which moves it into the private `data.quarantine` section of `.storage/reminders.storage`. The Repairs notice stays active while quarantined records exist. Back up the entire configuration, including hidden files. Restore from a known good backup or, with Home Assistant stopped, have an administrator examine the quarantined records offline. Correct and move each record back to its original collection under its original ID, taking care to preserve newer edits. Remove recovered copies from quarantine and restart. Never post raw storage files publicly. Invalid collection layouts block loading to prevent an empty overwrite.
+
+If an individual history file is missing, damaged or belongs to a different reminder, its older rows are unavailable. Live deliveries and intact histories remain usable. A Repairs notice appears, and Reminders preserves the reference in `data.quarantine` under `history_files` on the next save. Restore a matching full backup for recovery. Avoid manually combining history from different snapshots.
 
 ## Deliberate limitations
 
@@ -1156,7 +1174,7 @@ npm run lint
 npm test
 ```
 
-Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
+Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves, history file sizes and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
 
 CI covers HA 2026.7.0, 2026.9.4, 2026.10.4, 2026.11.3 and the current pinned release, including a real disk and persistent notification recovery test. A non-blocking job checks the newest compatible Home Assistant package including pre-releases. CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
 

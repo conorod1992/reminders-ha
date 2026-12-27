@@ -17,6 +17,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .authorization import async_resolve_list_user
 from .const import DOMAIN
+from .history import attention_reason as _attention_reason
 from .models import ActivationType, OccurrenceStatus, Reminder, ReminderStatus
 from .native_websocket import NATIVE_WEBSOCKET_HANDLERS
 from .services import _parse_datetime
@@ -49,28 +50,6 @@ from .websocket_api import (
 )
 
 COMMAND_PREFIX = f"{DOMAIN}/"
-
-
-def _attention_reason(reminder: Reminder) -> str | None:
-    """Return why a reminder currently needs user attention, if it does."""
-    if reminder.status is ReminderStatus.FAILED:
-        return "delivery_failed"
-    if reminder.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT or any(
-        item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-        for item in reminder.occurrence_history
-    ):
-        return "awaiting_acknowledgement"
-    if (reminder.allow_manual_completion or reminder.external_actions) and (
-        reminder.status is ReminderStatus.DELIVERED
-        or any(
-            item.status is OccurrenceStatus.DELIVERED
-            for item in reminder.occurrence_history
-        )
-    ):
-        return "action_available"
-    if reminder.last_occurrence_status is ReminderStatus.FAILED:
-        return "recent_delivery_failed"
-    return None
 
 
 def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, Any]:

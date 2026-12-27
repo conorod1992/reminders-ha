@@ -195,6 +195,7 @@ class UserPreferences:
     configured: bool = False
     history_retention_days: int = 90
     history_max_occurrences: int = 250
+    remove_finished_one_time: bool = False
     quiet_hours_enabled: bool = False
     quiet_hours_hold: bool = False
     quiet_hours_start: time = time(23, 0)
@@ -210,6 +211,7 @@ class UserPreferences:
             "configured": self.configured,
             "history_retention_days": self.history_retention_days,
             "history_max_occurrences": self.history_max_occurrences,
+            "remove_finished_one_time": self.remove_finished_one_time,
             "quiet_hours_enabled": self.quiet_hours_enabled,
             "quiet_hours_hold": self.quiet_hours_hold,
             "quiet_hours_start": self.quiet_hours_start.isoformat(timespec="minutes"),
@@ -228,6 +230,7 @@ class UserPreferences:
             configured=bool(data.get("configured", bool(data))),
             history_retention_days=int(data.get("history_retention_days", 90)),
             history_max_occurrences=int(data.get("history_max_occurrences", 250)),
+            remove_finished_one_time=data.get("remove_finished_one_time") is True,
             quiet_hours_enabled=bool(data.get("quiet_hours_enabled", False)),
             quiet_hours_hold=data.get("quiet_hours_hold") is True,
             quiet_hours_start=_parse_time(data.get("quiet_hours_start", "23:00")),

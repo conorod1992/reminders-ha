@@ -113,6 +113,7 @@ async def test_hold_after_gates_no_second_trigger(env, triggered, expire):
     await m.async_fire_named_trigger("job", user_id="u1")
     assert not env.dispatcher.calls
     assert (await m.async_get(task.id)).due == START + 60 * MIN
+    assert m.summary()[0] == (None if triggered and expire else START + 60 * MIN)
     await m.async_fire_named_trigger("job", user_id="u1")
     await env.tick(60 * MIN)
     # A delivery condition that matched inside its window is satisfied.

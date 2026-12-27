@@ -88,6 +88,7 @@ async def test_failed_setup_unloads_listeners_before_successful_retry(
         bus=bus,
         data={},
         config=SimpleNamespace(time_zone="UTC"),
+        config_entries=AsyncMock(),
         create_task=lambda coroutine, name=None: loop.create_task(coroutine, name=name),
     )
     monkeypatch.setattr(
@@ -194,6 +195,7 @@ async def test_panel_removal_waits_for_reload_result(monkeypatch, outcome):
         data={DOMAIN: entry.runtime_data},
         is_stopping=outcome == "stop",
         async_create_background_task=schedule,
+        config_entries=AsyncMock(),
     )
     async with entry.setup_lock:
         assert await async_unload_entry(hass, entry)
@@ -211,3 +213,20 @@ async def test_panel_removal_waits_for_reload_result(monkeypatch, outcome):
         unregister.assert_not_called()
     else:
         unregister.assert_called_once_with(hass)
+
+
+async def test_failed_sensor_unload_keeps_manager_and_cleanup_running():
+    from custom_components.reminders import DOMAIN, PERSISTENT_CLEANUP_DATA
+
+    manager = AsyncMock()
+    unsubscribe = Mock()
+    hass = SimpleNamespace(
+        data={DOMAIN: manager, PERSISTENT_CLEANUP_DATA: unsubscribe},
+        config_entries=SimpleNamespace(
+            async_unload_platforms=AsyncMock(return_value=False)
+        ),
+    )
+    assert not await async_unload_entry(hass, SimpleNamespace(runtime_data=manager))
+    assert hass.data[DOMAIN] is manager
+    manager.async_unload.assert_not_awaited()
+    unsubscribe.assert_not_called()
