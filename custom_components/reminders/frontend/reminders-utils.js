@@ -297,6 +297,8 @@ export function historyHighlights(occurrence, formatDate) {
 /** Explain the next user-visible step without changing reminder lifecycle state. */
 export function reminderNextStep(reminder, formatDate = (value) => value) {
   if (!reminder) return "";
+  const held = reminder.occurrence_history?.find((item) => item.quiet_hold);
+  if (held) return "Held for quiet hours until " + formatDate(held.next_escalation_at || held.due) + ".";
   if (reminder.native_trigger_failure_roles?.length) {
     const roles = reminder.native_trigger_failure_roles;
     if (roles.includes("conditions")) {

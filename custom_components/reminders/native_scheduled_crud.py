@@ -172,6 +172,7 @@ async def async_update_native_scheduled(
         candidate = dict(manager._reminders)
         candidate[reminder_id] = updated
         await manager._async_persist_state(candidate, manager._users)
+        updated = manager._reminders[reminder_id]
         manager._reschedule(force=True)
 
     # Runtime reconciliation happens only after durable state is committed.

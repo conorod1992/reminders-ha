@@ -10,6 +10,24 @@
       }
     }
   },
+  "options": {
+    "abort": {
+      "no_satellites": "Add an Assist satellite in Home Assistant before assigning an owner."
+    },
+    "error": {
+      "unavailable_assignment": "Choose an enabled satellite and an active user, or remove the assignment."
+    },
+    "step": {
+      "init": {
+        "title": "Assign an Assist satellite",
+        "description": "Anyone speaking to this satellite can read, change and delete this owner's reminders when Assist has no signed-in user. Only assign trusted devices. Signed-in users keep their own identity.",
+        "data": {
+          "device_id": "Satellite and current owner",
+          "user_id": "Owner for unsigned voice requests"
+        }
+      }
+    }
+  },
   "issues": {
     "storage_write": {
       "title": "Reminders could not save changes",
@@ -122,6 +140,7 @@
       "description": "Set a user's live delivery, acknowledgement, quiet-hours, and history defaults.",
       "fields": {
         "channels": {"description": "Default logical channels.", "name": "Channels"},
+        "quiet_hours_hold": {"description": "Delay the whole notification when any of its channels are quiet.", "name": "Hold until quiet hours end"},
         "notify_targets": {"description": "Notify entities for phone delivery.", "name": "Notify targets"},
         "mobile_app_services": {"description": "Explicit Companion App notify services for actions.", "name": "Companion App services"},
         "user_id": {"description": "User; defaults to the authenticated user.", "name": "User"},

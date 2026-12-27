@@ -80,6 +80,7 @@ def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, A
         item.to_dict()
         for item in reminder.occurrence_history
         if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        or item.quiet_hold
         or (
             item.status is OccurrenceStatus.WAITING_FOR_CONTEXT
             and item.id == reminder.current_occurrence_id

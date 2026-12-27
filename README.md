@@ -340,9 +340,11 @@ By default, quiet hours:
 - allow persistent notifications to continue
 - add a persistent notification as a fallback when a selected voice reminder is suppressed
 
-Quiet hours do **not** move the reminder to a later time.
+With the default behavior, the reminder remains due at its scheduled time. History records which channels were suppressed.
 
-The reminder is still considered due at its scheduled time. Its history records which delivery methods were suppressed.
+For a later announcement, enable **Hold until quiet hours end** in Preferences or set `quiet_hours_hold: true` in `reminders.set_user_preferences`. If any selected channel is quiet, the entire notification waits until the end of the window. This avoids duplicate alerts on the other channels. Fallback channels are unused for that send. The start and end must differ.
+
+A held alert survives a restart and does not use a repeat attempt while waiting. The original recurring schedule stays anchored. A trigger’s expiry still applies. A delivery condition that already released an occurrence does not have to fire again. Changing the window recalculates held times in Home Assistant’s time zone, including daylight-saving transitions.
 
 Urgent reminders can optionally bypass quiet hours.
 
@@ -716,6 +718,8 @@ Generic Notify entities receive the standard notification title/message only.
 
 If a selected Companion App service rejects the action payload, Reminders retries that same service once as a normal notification without buttons.
 
+After dismissal, completion, snooze, transfer or deletion, Reminders asks the original Companion App services to clear the matching notification. It tracks only services that accepted a tagged alert. It checks the original owner’s permission again before sending the clear request. Generic notify entities and plain-text fallbacks have no removable tag. Clearing depends on device connectivity and Companion App support.
+
 No Home Assistant automation is required to handle these actions.
 
 Opening a supported Companion App notification navigates directly to the linked reminder using an authorized Reminders WebSocket lookup. If the reminder has been deleted or the user does not have access, its private details are not shown.
@@ -833,7 +837,7 @@ data:
 response_variable: delivery_test
 ```
 
-The response includes successful and failed delivery methods plus safe error summaries.
+The response includes successful and failed delivery methods plus safe error summaries. A channel can appear in both lists if only some targets accepted the message. Reminders checks for missing or unavailable notify entities, missing Companion App services and announcement support on Assist satellites. A successful result means Home Assistant accepted the request. Actual playback or receipt on a physical device cannot be verified. Announcements allow up to three minutes per satellite for speech preparation and playback.
 
 ## Using Reminders with conversation agents
 
@@ -868,7 +872,15 @@ Normal Home Assistant ownership rules still apply.
 
 An ordinary user cannot read or change another user's reminders.
 
-If a title matches zero reminders or more than one reminder, the tool does not guess. It returns enough safe information for the conversation agent to ask a follow-up question.
+If a title matches zero reminders or more than one reminder, the tool asks for clarification. A partial title can suggest candidates. It cannot authorize an edit. For a date range, the list includes the earliest matching date of each series, even if an earlier occurrence is still pending. A projected date appears as `forecast: true`. The real schedule remains unchanged.
+
+Tool responses contain a compact summary. Use the details tool for the message, recurrence and up to five outstanding dates, or page through history. Tool responses exclude mobile action tokens, delivery destinations and raw trigger payloads.
+
+### Assist satellites without a signed-in user
+
+An administrator can open **Settings → Devices & services → Reminders → Configure**, choose a satellite and assign an active Home Assistant account. Save each assignment separately. Choose **Remove assignment** to revoke access. The change applies to the next request.
+
+**Anyone within speaking distance of an assigned satellite may read, create, change or delete that account’s reminders.** Only assign trusted devices. Mapping an administrator grants access to that account’s reminders only. A signed-in request always uses the signed-in user. Missing, disabled or unassigned satellites have no fallback identity. The conversation agent must pass Home Assistant’s Assist device ID to the Reminders tools.
 
 ## Integration developer support
 
@@ -955,13 +967,9 @@ They can coexist with Snooze and Dismiss.
 
 ### Lifecycle events
 
-Dismissal, manual completion, automatic completion, snooze, pause/resume, skip, external action selection, expiry, and deletion can fire the:
+The `reminders_lifecycle` event reports delivery, dismissal, manual or automatic completion, snooze, pause/resume, skip, external action selection, expiry and deletion.
 
-```text
-reminders_lifecycle
-```
-
-Home Assistant event.
+For an initial delivery, a snoozed retry or a follow-up, the event fires after the result is saved. Its `action` is `delivered` if any channel accepted the request and `failed` if none did. The `delivery` object gives `succeeded_channels`, `failed_channels`, `suppressed_channels` and the optional `repeat_attempt` number. To detect a partial failure, check `failed_channels` on a delivered event. A test notification does not create an event.
 
 The current event schema is versioned with `schema_version: 1`. Its safe payload can include:
 

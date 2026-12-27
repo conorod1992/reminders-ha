@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.core import Event, State
@@ -103,6 +104,9 @@ async def test_failed_setup_unloads_listeners_before_successful_retry(
         async def async_load(self) -> None:
             return None
 
+        async def async_stop(self) -> None:
+            return None
+
         async def async_reconcile(self, _reminders: Any) -> None:
             return None
 
@@ -128,7 +132,7 @@ async def test_failed_setup_unloads_listeners_before_successful_retry(
     monkeypatch.setattr(
         "custom_components.reminders.async_unregister_panel", lambda _hass: None
     )
-    entry = SimpleNamespace()
+    entry = SimpleNamespace(setup_lock=asyncio.Lock(), disabled_by=None)
 
     save = store.async_save
 
@@ -166,3 +170,44 @@ async def test_failed_setup_unloads_listeners_before_successful_retry(
     assert await async_unload_entry(hass, entry) is True  # type: ignore[arg-type]
     assert active_state_callbacks == []
     assert bus.listeners == []
+
+
+@pytest.mark.parametrize("outcome", ["disable", "stop", "unload", "reload"])
+async def test_panel_removal_waits_for_reload_result(monkeypatch, outcome):
+    from custom_components.reminders import DOMAIN
+
+    unregister = Mock()
+    monkeypatch.setattr(
+        "custom_components.reminders.async_unregister_panel", unregister
+    )
+    pending = []
+
+    def schedule(coro, name, eager_start):
+        pending.append(asyncio.create_task(coro, name=name))
+
+    entry = SimpleNamespace(
+        setup_lock=asyncio.Lock(),
+        disabled_by="user" if outcome == "disable" else None,
+        runtime_data=AsyncMock(),
+    )
+    hass = SimpleNamespace(
+        data={DOMAIN: entry.runtime_data},
+        is_stopping=outcome == "stop",
+        async_create_background_task=schedule,
+    )
+    async with entry.setup_lock:
+        assert await async_unload_entry(hass, entry)
+        assert DOMAIN not in hass.data
+        if outcome in ("disable", "stop"):
+            unregister.assert_called_once_with(hass)
+            assert not pending
+            return
+        await asyncio.sleep(0)
+        unregister.assert_not_called()
+        if outcome == "reload":
+            hass.data[DOMAIN] = object()
+    await asyncio.gather(*pending)
+    if outcome == "reload":
+        unregister.assert_not_called()
+    else:
+        unregister.assert_called_once_with(hass)

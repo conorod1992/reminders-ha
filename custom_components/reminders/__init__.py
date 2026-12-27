@@ -29,6 +29,7 @@ from .persistent_cleanup import (
 )
 from .services import async_register_services
 from .storage import ReminderStore
+from .websocket_api import async_bind_panel_subscriptions
 from .websocket_registration import async_register_websocket_api
 
 RemindersConfigEntry = ConfigEntry[InteropReminderManager]
@@ -72,6 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         # fails. Always tear down that partial runtime and preserve the original
         # setup exception.
         cleanup_unsub()
+        await cleanup.async_stop()
         hass.data.pop(PERSISTENT_CLEANUP_DATA, None)
         hass.data.pop(PERSISTENT_CLEANUP_COORDINATOR_DATA, None)
         with suppress(BaseException):
@@ -81,6 +83,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         raise
     entry.runtime_data = manager
     hass.data[DOMAIN] = manager
+    async_bind_panel_subscriptions(hass, manager)
     return True
 
 
@@ -89,8 +92,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: RemindersConfigEntry) -
     unsubscribe = hass.data.pop(PERSISTENT_CLEANUP_DATA, None)
     if unsubscribe is not None:
         unsubscribe()
-    hass.data.pop(PERSISTENT_CLEANUP_COORDINATOR_DATA, None)
     await entry.runtime_data.async_unload()
-    async_unregister_panel(hass)
+    coordinator = hass.data.pop(PERSISTENT_CLEANUP_COORDINATOR_DATA, None)
+    if coordinator is not None:
+        await coordinator.async_stop()
     hass.data.pop(DOMAIN, None)
+    # HA holds this lock across both phases of a reload. Removing the panel in
+    # between redirects anyone using it to Overview and drops their open form.
+    if entry.disabled_by or not entry.setup_lock.locked() or hass.is_stopping:
+        async_unregister_panel(hass)
+    else:
+
+        async def remove_if_unloaded() -> None:
+            async with entry.setup_lock:
+                if DOMAIN not in hass.data:
+                    async_unregister_panel(hass)
+
+        hass.async_create_background_task(
+            remove_if_unloaded(), "Reminders panel teardown", eager_start=False
+        )
     return True

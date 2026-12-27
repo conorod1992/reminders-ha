@@ -560,6 +560,11 @@ set_user_preferences:
       default: false
       selector:
         boolean:
+    quiet_hours_hold:
+      name: Hold delivery until quiet hours end
+      description: When a channel is quiet, delay the whole notification until the window ends. This also delays follow-ups.
+      selector:
+        boolean:
     quiet_hours_start:
       name: Quiet hours start
       description: Local wall-clock start; overnight windows are supported.

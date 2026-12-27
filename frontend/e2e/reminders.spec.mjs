@@ -356,11 +356,12 @@ test.describe("disposable preferences", () => {
     const original = (await callReminder(panel, "get_preferences")).preferences;
     try {
       const { preferences } = await callReminder(panel, "set_preferences", {
-        channels: ["persistent_notification"], quiet_hours_enabled: true,
+        channels: ["persistent_notification"], quiet_hours_enabled: true, quiet_hours_hold: true,
         quiet_hours_channels: ["phone", "voice"], quiet_hours_fallback_channels: [],
       });
       await panel.evaluate((element) => element._openPreferences(false));
       const dialog = panel.locator("dialog");
+      await expect(dialog.locator('[name="quiet_hold"]')).toBeChecked();
       await expect(dialog.locator(".quiet-summary")).toContainText("phone, voice");
       await expect(dialog.locator(".quiet-summary")).toContainText("Fallback: none");
       await dialog.locator(".save").click();
@@ -573,5 +574,61 @@ test("restore a snoozed date and switch between one time and daily without losin
       expect(current.delivery_triggers).toEqual(reminder.delivery_triggers);
       expect(Date.parse(current.due)).toBeGreaterThan(Date.now());
     }
+  } finally { await callReminder(panel, "delete", target); }
+});
+
+test("an open panel keeps receiving changes across live integration reloads", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const title = "Live edits " + Date.now();
+  const { reminder } = await callReminder(panel, "create", {
+    title, due: new Date(Date.now() + 86400000).toISOString(),
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    await expect(panel.getByText(title, { exact: true })).toBeVisible();
+    for (const i of [1, 2]) {
+      await panel.evaluate(async (element) => {
+        const hass = element._hass;
+        const path = "config/config_entries/entry";
+        const entries = await hass.callApi("GET", path);
+        const installed = entries.filter(entry => entry.domain === "reminders");
+        if (installed.length !== 1) throw new Error("Missing test integration");
+        await hass.callApi("POST", path + "/" + installed[0].entry_id + "/reload");
+      });
+      const edited = title + " after reload " + i;
+      await callReminder(panel, "update", { ...target, title: edited });
+      await expect(panel.getByText(edited, { exact: true })).toBeVisible();
+      // A second mutation cannot be satisfied by a refresh queued during setup.
+      await callReminder(panel, "update", { ...target, title });
+      await expect(panel.getByText(title, { exact: true })).toBeVisible();
+    }
+  } finally { await callReminder(panel, "delete", target); }
+});
+
+test("missing notification destinations fail in a delivery test and in history", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const channel = {
+    channels: ["phone", "voice"], notify_targets: ["notify.reminders_missing"],
+    mobile_app_services: ["notify.mobile_app_reminders_missing"], voice_targets: ["assist_satellite.reminders_missing"],
+  };
+  const result = await callReminder(panel, "test_delivery", channel);
+  expect(result.succeeded_channels).toEqual([]);
+  expect(result.failed_channels).toEqual(["phone", "voice"]);
+  expect(result.errors).toHaveLength(3);
+  const { reminder } = await callReminder(panel, "create", {
+    ...channel, title: "Test missing targets " + Date.now(),
+    due: new Date(Date.now() - 60000).toISOString(), delivery_mode: "custom",
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    const { reminder: saved } = await callReminder(panel, "get", target);
+    expect(saved.status).toBe("failed");
+    const row = saved.occurrence_history.at(-1);
+    expect(row.succeeded_channels).toEqual([]);
+    expect(row.failed_channels).toEqual(["phone", "voice"]);
+    expect(row.delivery_errors).toEqual(result.errors);
+    expect(row.delivered_at).toBeNull();
   } finally { await callReminder(panel, "delete", target); }
 });

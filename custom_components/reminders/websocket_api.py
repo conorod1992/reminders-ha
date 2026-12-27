@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from datetime import timedelta
 from functools import wraps
 from typing import Any, cast
@@ -52,6 +54,28 @@ from .triggers.models import TriggerDefinition, TriggerValidationError
 from .validation import vol
 
 COMMAND_PREFIX = f"{DOMAIN}/"
+_PANEL_LISTENERS = f"{DOMAIN}_panel_listeners"
+_LOGGER = logging.getLogger(__name__)
+
+
+@callback
+def async_bind_panel_subscriptions(
+    hass: HomeAssistant, manager: ReminderManager
+) -> None:
+    """WebSocket connections outlive a manager. Reattach and invalidate on reload."""
+    listeners: dict[Callable[[frozenset[str] | None], None], Callable[[], None]] = (
+        hass.data.setdefault(_PANEL_LISTENERS, {})
+    )
+    for listener, unsubscribe in tuple(listeners.items()):
+        unsubscribe()
+        listeners[listener] = manager.async_subscribe(listener)
+        try:
+            listener(None)
+        except Exception:
+            listeners.pop(listener)()
+            _LOGGER.debug("Could not refresh a disconnected Reminders panel")
+
+
 POLICY_SCHEMA: dict[Any, Any] = {
     vol.Optional("delivery_mode", default="default"): vol.In(("default", "custom")),
     vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
@@ -784,6 +808,7 @@ async def websocket_get_preferences(
             vol.Coerce(int), vol.Range(min=10, max=5000)
         ),
         vol.Optional("quiet_hours_enabled"): cv.boolean,
+        vol.Optional("quiet_hours_hold"): cv.boolean,
         vol.Optional("quiet_hours_start"): cv.time,
         vol.Optional("quiet_hours_end"): cv.time,
         vol.Optional("quiet_hours_channels"): vol.All(
@@ -816,6 +841,7 @@ async def websocket_set_preferences(
                 "history_retention_days",
                 "history_max_occurrences",
                 "quiet_hours_enabled",
+                "quiet_hours_hold",
                 "quiet_hours_start",
                 "quiet_hours_end",
                 "quiet_hours_channels",
@@ -894,11 +920,23 @@ def websocket_subscribe(
     """Subscribe to relevant invalidations, never reminder contents."""
 
     @callback
-    def changed(user_ids: frozenset[str]) -> None:
-        if connection.user.is_admin or connection.user.id in user_ids:
+    def changed(user_ids: frozenset[str] | None) -> None:
+        if (
+            user_ids is None
+            or connection.user.is_admin
+            or connection.user.id in user_ids
+        ):
             connection.send_event(msg["id"], {"changed": True})
 
-    connection.subscriptions[msg["id"]] = _manager(hass).async_subscribe(changed)
+    listeners = hass.data.setdefault(_PANEL_LISTENERS, {})
+    listeners[changed] = _manager(hass).async_subscribe(changed)
+
+    @callback
+    def unsubscribe() -> None:
+        if remove := listeners.pop(changed, None):
+            remove()
+
+    connection.subscriptions[msg["id"]] = unsubscribe
     connection.send_result(msg["id"])
 
 

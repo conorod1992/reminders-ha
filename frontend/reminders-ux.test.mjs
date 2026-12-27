@@ -141,12 +141,14 @@ test("delivery test feedback includes partial success rather than hiding healthy
   panel._call = async () => ({
     succeeded_channels: ["phone"],
     failed_channels: ["voice"],
+    errors: ["voice: assist_satellite.hall: unavailable"],
   });
   const host = { textContent: "", className: "" };
   const dialog = { _preferencesOwner: "owner", querySelector: () => host };
   await panel._testDelivery(dialog, "owner", "all");
   assert.match(host.textContent, /Succeeded: phone/);
   assert.match(host.textContent, /Failed: voice/);
+  assert.match(host.textContent, /assist_satellite.hall: unavailable/);
   assert.equal(host.className, "test-result hint");
 });
 

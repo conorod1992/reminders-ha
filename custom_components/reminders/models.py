@@ -196,6 +196,7 @@ class UserPreferences:
     history_retention_days: int = 90
     history_max_occurrences: int = 250
     quiet_hours_enabled: bool = False
+    quiet_hours_hold: bool = False
     quiet_hours_start: time = time(23, 0)
     quiet_hours_end: time = time(7, 0)
     quiet_hours_channels: tuple[str, ...] = ("voice",)
@@ -210,6 +211,7 @@ class UserPreferences:
             "history_retention_days": self.history_retention_days,
             "history_max_occurrences": self.history_max_occurrences,
             "quiet_hours_enabled": self.quiet_hours_enabled,
+            "quiet_hours_hold": self.quiet_hours_hold,
             "quiet_hours_start": self.quiet_hours_start.isoformat(timespec="minutes"),
             "quiet_hours_end": self.quiet_hours_end.isoformat(timespec="minutes"),
             "quiet_hours_channels": list(self.quiet_hours_channels),
@@ -227,6 +229,7 @@ class UserPreferences:
             history_retention_days=int(data.get("history_retention_days", 90)),
             history_max_occurrences=int(data.get("history_max_occurrences", 250)),
             quiet_hours_enabled=bool(data.get("quiet_hours_enabled", False)),
+            quiet_hours_hold=data.get("quiet_hours_hold") is True,
             quiet_hours_start=_parse_time(data.get("quiet_hours_start", "23:00")),
             quiet_hours_end=_parse_time(data.get("quiet_hours_end", "07:00")),
             quiet_hours_channels=tuple(
@@ -279,10 +282,15 @@ class Occurrence:
     escalation_history: tuple[EscalationAttempt, ...] = ()
     redelivery_count: int = 0
     retry_delivery: bool = False
+    quiet_hold: bool = False
     claimed_at: datetime | None = None
 
     def updated(self, **changes: Any) -> Self:
         """Return an updated immutable occurrence."""
+        if self.quiet_hold and (
+            "status" in changes or "due" in changes or "next_escalation_at" in changes
+        ):
+            changes.setdefault("quiet_hold", False)
         if self.retry_delivery and "status" in changes:
             changes.setdefault("retry_delivery", False)
         if (
@@ -363,6 +371,7 @@ class Occurrence:
             "escalation_attempt_count": self.escalation_attempt_count,
             "escalation_history": [item.to_dict() for item in self.escalation_history],
             "redelivery_count": self.redelivery_count,
+            **({"quiet_hold": True} if self.quiet_hold else {}),
             **({"retry_delivery": True} if self.retry_delivery else {}),
             **(
                 {"claimed_at": _format_datetime(self.claimed_at)}
@@ -460,6 +469,7 @@ class Occurrence:
                 for item in data.get("escalation_history", [])
             ),
             redelivery_count=int(data.get("redelivery_count", 0)),
+            quiet_hold=data.get("quiet_hold") is True,
             retry_delivery=data.get("retry_delivery") is True,
             claimed_at=_optional_datetime(data.get("claimed_at")),
         )

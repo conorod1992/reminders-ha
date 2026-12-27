@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -57,6 +57,7 @@ from .permissions import (
 from .persistent_cleanup import (
     async_finalize_persistent_delivery_cleanup,
     async_prepare_persistent_cleanup,
+    schedule_mobile_cleanup,
 )
 from .recurrence import (
     RecurrenceRule,
@@ -212,7 +213,7 @@ class ReminderManager:
     async def _async_save_pending_results(self) -> None:
         """Give known outcomes a final write together before losing their timer."""
         candidate = dict(self._reminders)
-        changed = False
+        recorded: list[_DeliveryOutcome] = []
         for outcome in self._pending_results:
             current = candidate.get(outcome.reminder_id)
             if current is None:
@@ -222,9 +223,11 @@ class ReminderManager:
                 updated = _record_outcome(current, item, outcome)
                 if updated is not None:
                     candidate[current.id] = updated
-                    changed = True
-        if changed:
+                    recorded.append(outcome)
+        if recorded:
             await self._async_persist_state(candidate, self._users)
+            for outcome in recorded:
+                self._fire_delivery_event(candidate[outcome.reminder_id], outcome)
 
     def async_subscribe(
         self, listener: Callable[[frozenset[str]], None]
@@ -557,6 +560,7 @@ class ReminderManager:
         limit: int = 500,
         offset: int = 0,
         predicate: Callable[[Reminder], bool] | None = None,
+        project_due: Callable[[Reminder], datetime | None] | None = None,
     ) -> tuple[list[Reminder], int]:
         """Return one filtered reminder page and its pre-pagination total."""
         after = _normalize_due(due_after) if due_after else None
@@ -570,14 +574,6 @@ class ReminderManager:
                 for reminder in self._reminders.values()
                 if (user_id is None or reminder.user_id == user_id)
                 and (not pending_only or reminder.status is ReminderStatus.PENDING)
-                and (
-                    after is None
-                    or (reminder.due is not None and reminder.due >= after)
-                )
-                and (
-                    before is None
-                    or (reminder.due is not None and reminder.due <= before)
-                )
                 and (
                     recurring is None or (reminder.recurrence is not None) is recurring
                 )
@@ -595,15 +591,25 @@ class ReminderManager:
                     or needle in (reminder.message or "").casefold()
                 )
             ]
-            ordered = sorted(
-                values,
-                key=lambda item: (
-                    item.due is None,
-                    item.due or item.created_at,
-                    item.id,
-                ),
+
+        # Immutable, authorized snapshot. Project and sort before pagination.
+        def select() -> tuple[list[Reminder], int]:
+            matches = []
+            for item in values:
+                due = project_due(item) if project_due else item.due
+                if after is not None and (due is None or due < after):
+                    continue
+                if before is not None and (due is None or due > before):
+                    continue
+                matches.append((due is None, due or item.created_at, item.id, item))
+            matches.sort(key=lambda entry: entry[:3])
+            return [entry[3] for entry in matches[offset : offset + limit]], len(
+                matches
             )
-        return ordered[offset : offset + limit], len(ordered)
+
+        if project_due is not None and hasattr(self._hass, "async_add_executor_job"):
+            return await self._hass.async_add_executor_job(select)
+        return select()
 
     async def async_list(
         self,
@@ -920,6 +926,7 @@ class ReminderManager:
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
+            updated = self._reminders[reminder_id]
             self._reschedule(force=True)
         self._cancel_trigger_duration_timers(reminder_id)
         await self._trigger_registry.async_sync(self._reminders.values())
@@ -2589,6 +2596,7 @@ class ReminderManager:
             "history_retention_days",
             "history_max_occurrences",
             "quiet_hours_enabled",
+            "quiet_hours_hold",
             "quiet_hours_start",
             "quiet_hours_end",
             "quiet_hours_channels",
@@ -2620,6 +2628,9 @@ class ReminderManager:
                 quiet_hours_enabled=bool(
                     changes.get("quiet_hours_enabled", current.quiet_hours_enabled)
                 ),
+                quiet_hours_hold=bool(
+                    changes.get("quiet_hours_hold", current.quiet_hours_hold)
+                ),
                 quiet_hours_start=_coerce_time(
                     changes.get("quiet_hours_start", current.quiet_hours_start)
                 ),
@@ -2640,6 +2651,7 @@ class ReminderManager:
             users = dict(self._users)
             users[user_id] = preferences
             await self._async_persist_state(self._reminders, users)
+            self._reschedule(force=True)
         self._notify_changed({user_id})
         return preferences
 
@@ -3107,6 +3119,10 @@ class ReminderManager:
                     and preferences.require_acknowledgement
                 )
             )
+            if await self._async_hold_quiet(
+                reminder, item, preferences, effective_now, primary=False
+            ):
+                return
             claimed_item = _claim_occurrence(item, effective_now)
             claimed = reminder.updated(
                 occurrence_history=tuple(
@@ -3175,6 +3191,10 @@ class ReminderManager:
                 self._unloaded
                 or self._reminders.get(reminder_id) is not reminder
                 or self._users.get(reminder.user_id, UserPreferences()) != preferences
+            ):
+                return
+            if await self._async_hold_quiet(
+                reminder, item, preferences, effective_now, primary=False
             ):
                 return
             attempt = EscalationAttempt(
@@ -3307,6 +3327,10 @@ class ReminderManager:
                     raise ReminderValidationError(
                         "Active occurrence history is missing"
                     )
+                if await self._async_hold_quiet(
+                    claimed, occurrence, preferences, effective_now, primary=True
+                ):
+                    return
                 delivery_reminder = claimed.updated(
                     notification_actions=_notification_actions(
                         occurrence.notification_action_token,
@@ -3316,7 +3340,7 @@ class ReminderManager:
                         occurrence.external_action_id,
                     )
                 )
-        except asyncio.CancelledError:
+        except Exception, asyncio.CancelledError:
             if occurrence_id is not None:
                 self._retry_unsent_claim(reminder_id, occurrence_id)
             raise
@@ -3364,6 +3388,8 @@ class ReminderManager:
                 self._pending_results.add(outcome)
                 self._schedule_claim_retry()
             raise
+        if updated is not None:
+            self._fire_delivery_event(updated, outcome)
         if updated is None or (
             outcome.attempt is not None
             and item is not None
@@ -3376,6 +3402,28 @@ class ReminderManager:
             self._notify_changed({updated.user_id})
             if outcome.attempt is None and not outcome.historical:
                 await self._trigger_registry.async_sync(self._reminders.values())
+
+    def _fire_delivery_event(
+        self, reminder: Reminder, outcome: _DeliveryOutcome
+    ) -> None:
+        """Publish only a committed result, with no text, targets, errors or tokens."""
+        try:
+            self._fire_lifecycle_event(
+                reminder,
+                "delivered" if outcome.result.succeeded else "failed",
+                occurrence_id=outcome.claim.id,
+                delivery={
+                    "succeeded_channels": list(outcome.result.succeeded),
+                    "failed_channels": list(outcome.result.failed_channels),
+                    "suppressed_channels": list(outcome.suppressed),
+                    "repeat_attempt": outcome.attempt.number
+                    if outcome.attempt
+                    else None,
+                },
+            )
+        except Exception:
+            # Observer failures must never cause a second delivery or save.
+            _LOGGER.exception("Unable to publish committed delivery result")
 
     def _retry_unsent_claim(self, reminder_id: str, occurrence_id: str) -> None:
         """Recheck a specific committed claim that never reached a provider."""
@@ -3394,6 +3442,51 @@ class ReminderManager:
         if self._scheduler_retry_at is None:
             self._scheduler_retry_at = dt_util.utcnow() + timedelta(seconds=5)
             self._reschedule(force=True)
+
+    async def _async_hold_quiet(
+        self,
+        reminder: Reminder,
+        item: Occurrence,
+        preferences: UserPreferences,
+        now: datetime,
+        *,
+        primary: bool,
+    ) -> bool:
+        """Hold the entire send once after its gates, before consuming follow-ups."""
+        until = _quiet_hold_until(self._hass, reminder, preferences, now)
+        if until is None:
+            return False
+        held = (
+            item.updated(next_escalation_at=until, quiet_hold=True)
+            if item.next_escalation_at is not None and not primary
+            else item.updated(
+                status=OccurrenceStatus.SCHEDULED,
+                due=until,
+                quiet_hold=True,
+                retry_delivery=primary
+                and reminder.activation_type is ActivationType.TIME,
+            )
+        )
+        updated = reminder.updated(
+            occurrence_history=tuple(
+                _replace_occurrence(list(reminder.occurrence_history), held)
+            ),
+            updated_at=now,
+        )
+        if primary:
+            updated = updated.updated(
+                status=ReminderStatus.PENDING
+                if reminder.activation_type is ActivationType.TIME
+                else ReminderStatus.WAITING_FOR_TRIGGER,
+                due=until,
+                snoozed_until=None,
+            )
+        await self._async_persist_state(
+            {**self._reminders, reminder.id: updated}, self._users
+        )
+        self._reschedule(force=True)
+        self._notify_changed({reminder.user_id})
+        return True
 
     def _delivery_plan(
         self,
@@ -3682,6 +3775,17 @@ class ReminderManager:
             for key, value in reminders.items()
         }
         user_copy = dict(users)
+        for key, new in reminder_copy.items():
+            old_reminder = self._reminders.get(key)
+            if old_reminder is not None and (
+                old_reminder.user_id != new.user_id
+                or old_reminder.delivery_policy != new.delivery_policy
+                or old_reminder.quiet_hours_policy != new.quiet_hours_policy
+                or self._users.get(new.user_id) != users.get(new.user_id)
+            ):
+                reminder_copy[key] = _refresh_quiet_holds(
+                    self._hass, new, users.get(new.user_id, UserPreferences()), now
+                )
         await async_prepare_persistent_cleanup(
             self._hass, self._reminders, reminder_copy
         )
@@ -3702,6 +3806,7 @@ class ReminderManager:
         self._committed_snapshot = snapshot
         self._reminders = reminder_copy
         self._users = user_copy
+        schedule_mobile_cleanup(self._hass, reminder_copy)
         if maintenance_due:
             self._next_history_cleanup = now + timedelta(days=1)
 
@@ -3724,13 +3829,14 @@ class ReminderManager:
         *,
         occurrence_id: str | None = None,
         external_action_id: str | None = None,
+        delivery: dict[str, Any] | None = None,
     ) -> None:
         """Publish a durable lifecycle transition without reminder content."""
         bus = getattr(self._hass, "bus", None)
         fire = getattr(bus, "async_fire", None)
         if not callable(fire):
             return
-        payload = {
+        payload: dict[str, Any] = {
             "reminder_id": reminder.id,
             "occurrence_id": occurrence_id,
             "user_id": reminder.user_id,
@@ -3741,6 +3847,8 @@ class ReminderManager:
         }
         if external_action_id is not None:
             payload["external_action_id"] = external_action_id
+        if delivery is not None:
+            payload["delivery"] = delivery
         fire(LIFECYCLE_EVENT, payload)
 
     def _require(
@@ -3779,6 +3887,65 @@ def _is_quiet_now(
     return quiet_hours_active(
         local_time, preferences.quiet_hours_start, preferences.quiet_hours_end
     )
+
+
+@lru_cache(maxsize=256)
+def _quiet_end(
+    minute: datetime, zone: ZoneInfo, start: time, end: time
+) -> datetime | None:
+    """Search real UTC minutes so both folds and nonexistent end times work."""
+    if start == end:
+        return None
+    candidate = minute
+    for _ in range(48 * 60):
+        candidate += timedelta(minutes=1)
+        if not quiet_hours_active(candidate.astimezone(zone).time(), start, end):
+            return candidate
+    return None
+
+
+def _quiet_hold_until(
+    hass: HomeAssistant, reminder: Reminder, preferences: UserPreferences, now: datetime
+) -> datetime | None:
+    if (
+        not preferences.quiet_hours_hold
+        or not preferences.quiet_hours_enabled
+        or reminder.quiet_hours_policy is QuietHoursPolicy.IGNORE
+        or not set(
+            (reminder.delivery_policy or preferences.default_delivery_policy).channels
+        ).intersection(preferences.quiet_hours_channels)
+        or not _is_quiet_now(hass, now, preferences)
+    ):
+        return None
+    zone = ZoneInfo(getattr(getattr(hass, "config", None), "time_zone", "UTC"))
+    return _quiet_end(
+        now.astimezone(UTC).replace(second=0, microsecond=0),
+        zone,
+        preferences.quiet_hours_start,
+        preferences.quiet_hours_end,
+    )
+
+
+def _refresh_quiet_holds(
+    hass: HomeAssistant, reminder: Reminder, preferences: UserPreferences, now: datetime
+) -> Reminder:
+    """Recalculate only previously held deadlines on a policy change."""
+    if not any(item.quiet_hold for item in reminder.occurrence_history):
+        return reminder
+    until = _quiet_hold_until(hass, reminder, preferences, now)
+    when = until or now
+    due = reminder.due
+    history = []
+    for item in reminder.occurrence_history:
+        if item.quiet_hold:
+            if item.next_escalation_at is not None:
+                item = item.updated(next_escalation_at=when, quiet_hold=bool(until))
+            elif item.status is OccurrenceStatus.SCHEDULED:
+                item = item.updated(due=when, quiet_hold=bool(until))
+                if reminder.current_occurrence_id == item.id and not reminder.paused:
+                    due = when
+        history.append(item)
+    return reminder.updated(due=due, occurrence_history=tuple(history), updated_at=now)
 
 
 def _normalize_schedule_edit(current: Reminder, changes: dict[str, Any]) -> None:
@@ -4300,6 +4467,14 @@ def _validate_policy(policy: DeliveryPolicy | None) -> None:
 
 
 def _validate_preferences(preferences: UserPreferences) -> None:
+    if (
+        preferences.quiet_hours_enabled
+        and preferences.quiet_hours_hold
+        and preferences.quiet_hours_start == preferences.quiet_hours_end
+    ):
+        raise ReminderValidationError(
+            "Holding delivery needs a quiet-hours end time different from its start"
+        )
     if not 1 <= preferences.history_retention_days <= 3650:
         raise ReminderValidationError(
             "History retention must be between 1 and 3650 days"
@@ -4761,6 +4936,7 @@ def _automatic_completion_occurrence(reminder: Reminder) -> Occurrence | None:
         and active
         and active.status is OccurrenceStatus.SCHEDULED
         and not active.snoozed
+        and not active.quiet_hold
     ):
         now = dt_util.utcnow()
         recent = next(

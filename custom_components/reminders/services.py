@@ -296,6 +296,7 @@ PREFERENCES_SCHEMA = Schema(
             vol.Coerce(int), vol.Range(min=10, max=5000)
         ),
         vol.Optional("quiet_hours_enabled"): cv.boolean,
+        vol.Optional("quiet_hours_hold"): cv.boolean,
         vol.Optional("quiet_hours_start"): cv.time,
         vol.Optional("quiet_hours_end"): cv.time,
         vol.Optional("quiet_hours_channels"): vol.All(
@@ -589,6 +590,7 @@ def async_register_services(hass: HomeAssistant) -> None:
                     "history_retention_days",
                     "history_max_occurrences",
                     "quiet_hours_enabled",
+                    "quiet_hours_hold",
                     "quiet_hours_start",
                     "quiet_hours_end",
                     "quiet_hours_channels",

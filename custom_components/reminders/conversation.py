@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -25,6 +25,7 @@ from .manager import ReminderManager, ReminderValidationError
 from .models import (
     AcknowledgementPolicy,
     ActivationType,
+    Occurrence,
     OccurrenceStatus,
     QuietHoursPolicy,
     Reminder,
@@ -32,7 +33,7 @@ from .models import (
     TriggerRepeatPolicy,
     WhileAwaitingAcknowledgement,
 )
-from .recurrence import RecurrenceFrequency
+from .recurrence import RecurrenceFrequency, next_due_after
 from .services import (
     _parse_datetime,
     _policy_from_data,
@@ -41,6 +42,7 @@ from .services import (
 )
 from .triggers.models import TriggerDefinition
 from .validation import Schema, vol
+from .voice_access import SatelliteActor, async_satellite_actor
 
 ToolHandler = Callable[
     [HomeAssistant, dict[str, Any], llm.LLMContext], Awaitable[dict[str, Any]]
@@ -95,8 +97,19 @@ class RemindersAPI(llm.API):
             api_prompt=(
                 "Use Reminders tools for reminder requests. Never guess which reminder "
                 "to change when a tool returns needs_disambiguation. Times are "
-                "interpreted "
-                "in Home Assistant's configured timezone unless they include an offset."
+                "in Home Assistant's time zone unless they include an offset. "
+                "For a date use due_after and due_before. A forecast is a projected "
+                "series date. The same object format applies to trigger, "
+                "deliver_when and complete_when. "
+                'Examples include {"type":"state","entity_id":"person.sam",'
+                '"to":"home","for_seconds":30}, '
+                '{"type":"numeric_state","entity_id":"sensor.temp","above":25}, '
+                '{"type":"zone","entity_id":"person.sam",'
+                '"zone_entity_id":"zone.home","event":"enter"}, '
+                '{"type":"event","event_type":"delivery_arrived"} (admin only), or '
+                '{"type":"named","trigger_id":"job_done"}. '
+                "For numeric limits use above or below. "
+                "Ask before choosing a suggested partial match."
             ),
             llm_context=llm_context,
             tools=_tools(),
@@ -207,8 +220,8 @@ def _tools() -> list[llm.Tool]:
         ),
         RemindersTool(
             "list_reminders",
-            "List upcoming reminders, optionally searching title/message or a "
-            "due range.",
+            "List upcoming reminders. Search title/message or supply an inclusive "
+            "due range for the first matching date of each series.",
             Schema(
                 {
                     vol.Optional("user_id"): cv.string,
@@ -365,7 +378,8 @@ def _tools() -> list[llm.Tool]:
         ),
         RemindersTool(
             "snooze_reminder",
-            "Snooze only the active occurrence by due time or minutes.",
+            "Repeat a delivered alert by due time or minutes. Use occurrence_id to "
+            "select an alert. Use wait_for_next_trigger to wait for a new event.",
             Schema(
                 vol.All(
                     Schema(
@@ -443,23 +457,119 @@ def _manager(hass: HomeAssistant) -> ReminderManager:
     return manager
 
 
-def _compact_reminder(reminder: Reminder) -> dict[str, Any]:
-    """Serialize list results without embedding bounded historical occurrences."""
-    return reminder.updated(
-        occurrence_history=tuple(
-            item
-            for item in reminder.occurrence_history
-            if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+def _occurrence_result(row: Occurrence) -> dict[str, Any]:
+    return {"id": row.id, "status": row.status.value, "due": row.due.isoformat()}
+
+
+def _compact_reminder(reminder: Reminder, *, details: bool = False) -> dict[str, Any]:
+    """Allowlist speech-relevant fields. Never expose storage or action credentials."""
+    data: dict[str, Any] = {
+        "id": reminder.id,
+        "title": reminder.title,
+        "status": reminder.status.value,
+        "due": reminder.due.isoformat() if reminder.due else None,
+    }
+    if reminder.trigger_summary:
+        data["trigger_summary"] = reminder.trigger_summary
+    if reminder.recurrence:
+        rule = reminder.recurrence
+        data["recurrence"] = {
+            "frequency": rule.frequency.value,
+            "interval": rule.interval,
+        }
+        if details:
+            data["recurrence"] = {
+                key: value
+                for key, value in rule.to_dict().items()
+                if value is not None and value != []
+            }
+    if details:
+        data["delivery_policy"] = (
+            {"channels": list(reminder.delivery_policy.channels)}
+            if reminder.delivery_policy
+            else None
         )
-    ).to_dict()
+        if reminder.message:
+            data["message"] = reminder.message
+        if reminder.allow_manual_completion:
+            data["allow_manual_completion"] = True
+        if reminder.deliver_when_summary:
+            data["deliver_when"] = reminder.deliver_when_summary
+        if reminder.complete_when_summary:
+            data["complete_when"] = reminder.complete_when_summary
+        if reminder.current_occurrence_id:
+            data["current_occurrence_id"] = reminder.current_occurrence_id
+        if reminder.paused:
+            data["paused"] = True
+    outstanding = [
+        item
+        for item in reminder.occurrence_history
+        if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        or (
+            item.status is OccurrenceStatus.DELIVERED
+            and reminder.allow_manual_completion
+        )
+    ]
+    if outstanding:
+        data["outstanding_count"] = len(outstanding)
+        if details:
+            data["outstanding"] = [
+                _occurrence_result(item) for item in outstanding[-5:]
+            ]
+    return data
+
+
+def _projected_date(reminder: Reminder, after: datetime | None) -> datetime | None:
+    """Find the first matching date without advancing or replaying the series."""
+    due = reminder.due
+    dates = [
+        row.due
+        for row in reminder.occurrence_history
+        if row.status is OccurrenceStatus.SCHEDULED
+        and row.snoozed
+        and (after is None or row.due >= after)
+    ]
+    if due is not None:
+        if after is None or due >= after:
+            dates.append(due)
+        elif (
+            reminder.status is ReminderStatus.PENDING
+            and reminder.recurrence
+            and not reminder.paused
+        ):
+            cursor = max(
+                due, reminder.scheduled_due or due, after - timedelta(microseconds=1)
+            )
+            if candidate := next_due_after(reminder.recurrence, cursor):
+                dates.append(candidate)
+    return min(dates, default=None)
+
+
+def _check_satellite_fields(actor: Actor, args: dict[str, Any]) -> None:
+    if isinstance(actor, SatelliteActor) and (
+        args.get("mobile_app_services")
+        or any(
+            isinstance(args.get(key), dict)
+            and str(args[key].get("type", "")).strip().lower() == "event"
+            for key in ("trigger", "deliver_when", "complete_when")
+        )
+    ):
+        raise HomeAssistantError(
+            "Use a signed-in administrator to configure these options"
+        )
 
 
 async def _identity(hass: HomeAssistant, context: llm.LLMContext) -> tuple[Actor, str]:
     user_id = context.context.user_id if context.context is not None else None
-    actor = await async_actor(hass, user_id)
-    if actor is None:
+    actor: Actor | None = (
+        await async_actor(hass, user_id)
+        if user_id is not None
+        else await async_satellite_actor(hass, context)
+    )
+    if actor is None or not getattr(actor, "is_active", True):
         raise HomeAssistantError(
             "Reminders conversation tools require an authenticated Home Assistant user"
+            " or an assigned Assist satellite"
         )
     return actor, actor.id
 
@@ -468,6 +578,7 @@ async def _create(
     hass: HomeAssistant, args: dict[str, Any], context: llm.LLMContext
 ) -> dict[str, Any]:
     actor, _ = await _identity(hass, context)
+    _check_satellite_fields(actor, args)
     user_id = await async_resolve_target_user(hass, actor, args.get("user_id"))
     due = (
         _parse_datetime(hass, args["due"])
@@ -486,13 +597,14 @@ async def _create(
         escalation=args.get("escalation"),
         allow_manual_completion=args["allow_manual_completion"],
     )
-    return {"reminder": reminder.to_dict()}
+    return {"reminder": _compact_reminder(reminder, details=True)}
 
 
 async def _create_recurring(
     hass: HomeAssistant, args: dict[str, Any], context: llm.LLMContext
 ) -> dict[str, Any]:
     actor, _ = await _identity(hass, context)
+    _check_satellite_fields(actor, args)
     user_id = await async_resolve_target_user(hass, actor, args.get("user_id"))
     reminder = await _manager(hass).async_create_recurring(
         user_id=user_id,
@@ -506,13 +618,14 @@ async def _create_recurring(
         escalation=args.get("escalation"),
         allow_manual_completion=args["allow_manual_completion"],
     )
-    return {"reminder": reminder.to_dict()}
+    return {"reminder": _compact_reminder(reminder, details=True)}
 
 
 async def _create_triggered(
     hass: HomeAssistant, args: dict[str, Any], context: llm.LLMContext
 ) -> dict[str, Any]:
     actor, _ = await _identity(hass, context)
+    _check_satellite_fields(actor, args)
     user_id = await async_resolve_target_user(hass, actor, args.get("user_id"))
     reminder = await _manager(hass).async_create_triggered(
         user_id=user_id,
@@ -540,7 +653,7 @@ async def _create_triggered(
         escalation=args.get("escalation"),
         allow_manual_completion=args["allow_manual_completion"],
     )
-    return {"reminder": reminder.to_dict()}
+    return {"reminder": _compact_reminder(reminder, details=True)}
 
 
 async def _list(
@@ -559,16 +672,25 @@ async def _list(
             ReminderStatus.WAITING_FOR_TRIGGER,
             ReminderStatus.INACTIVE_BEFORE_AVAILABLE_FROM,
         }
+    after = _parse_datetime(hass, args["due_after"]) if "due_after" in args else None
+    before = _parse_datetime(hass, args["due_before"]) if "due_before" in args else None
+    if before and after and before < after:
+        raise ReminderValidationError("End of range must follow the start")
+    projections: dict[str, datetime] = {}
+
+    def project(item: Reminder) -> datetime | None:
+        date = _projected_date(item, after)
+        if date is not None and date != item.due:
+            projections[item.id] = date
+        return date
+
     reminders, total = await _manager(hass).async_list_page(
         user_id=user_id,
         statuses=statuses,
         query=args.get("query"),
-        due_after=_parse_datetime(hass, args["due_after"])
-        if "due_after" in args
-        else None,
-        due_before=_parse_datetime(hass, args["due_before"])
-        if "due_before" in args
-        else None,
+        due_after=after,
+        due_before=before,
+        project_due=project if after or before else None,
         recurring=args.get("recurring"),
         activation_type=(
             ActivationType(args["activation_type"])
@@ -579,7 +701,16 @@ async def _list(
         offset=args.get("offset", 0),
     )
     return {
-        "reminders": [_compact_reminder(item) for item in reminders],
+        "reminders": [
+            {
+                **_compact_reminder(item),
+                "due": projections[item.id].isoformat(),
+                "forecast": True,
+            }
+            if item.id in projections
+            else _compact_reminder(item)
+            for item in reminders
+        ],
         "total": total,
         "offset": args.get("offset", 0),
         "next_offset": args.get("offset", 0) + len(reminders),
@@ -600,6 +731,10 @@ async def _resolve_reminder(
     # Check the full bounded search rather than its first 500 rows: an
     # exact duplicate beyond that page must never be silently overlooked.
     matches: list[Reminder] = []
+    suggestions: list[Reminder] = []
+    needle = args["title"].strip().casefold()
+    if not needle:
+        raise ReminderValidationError("Provide a title or ID")
     offset = 0
     page_size = 1000
     search_exhausted = False
@@ -607,11 +742,12 @@ async def _resolve_reminder(
         page, total = await manager.async_list_page(
             user_id=user_id, query=args["title"], limit=page_size, offset=offset
         )
-        matches.extend(
-            item
-            for item in page
-            if item.title.casefold() == args["title"].strip().casefold()
-        )
+        for item in page:
+            title = item.title.casefold()
+            if title == needle:
+                matches.append(item)
+            elif needle in title and len(suggestions) < 10:
+                suggestions.append(item)
         offset += len(page)
         if offset >= total or not page:
             search_exhausted = True
@@ -637,7 +773,7 @@ async def _resolve_reminder(
                     "trigger_summary": item.trigger_summary,
                     "recurring": item.recurrence is not None,
                 }
-                for item in matches[:10]
+                for item in (matches or suggestions)[:10]
             ],
         },
         actor,
@@ -648,16 +784,20 @@ async def _get(
     hass: HomeAssistant, args: dict[str, Any], context: llm.LLMContext
 ) -> dict[str, Any]:
     reminder, response, _ = await _resolve_reminder(hass, args, context)
-    return response or {"reminder": reminder.to_dict()}  # type: ignore[union-attr]
+    if response is not None:
+        return response
+    assert reminder is not None
+    return {"reminder": _compact_reminder(reminder, details=True)}
 
 
 async def _update(
     hass: HomeAssistant, args: dict[str, Any], context: llm.LLMContext
 ) -> dict[str, Any]:
-    reminder, response, _ = await _resolve_reminder(hass, args, context)
+    reminder, response, actor = await _resolve_reminder(hass, args, context)
     if response is not None:
         return response
     assert reminder is not None
+    _check_satellite_fields(actor, args)
     changes: dict[str, Any] = {}
     if "new_title" in args:
         changes["title"] = args["new_title"]
@@ -706,7 +846,7 @@ async def _update(
     updated = await _manager(hass).async_update(
         reminder.id, expected_user_id=reminder.user_id, **changes
     )
-    return {"reminder": updated.to_dict()}
+    return {"reminder": _compact_reminder(updated, details=True)}
 
 
 async def _delete(
@@ -730,7 +870,7 @@ async def _pause_series(
     updated = await _manager(hass).async_pause(
         reminder.id, expected_user_id=reminder.user_id
     )
-    return {"reminder": updated.to_dict()}
+    return {"reminder": _compact_reminder(updated, details=True)}
 
 
 async def _resume_series(
@@ -743,7 +883,7 @@ async def _resume_series(
     updated = await _manager(hass).async_resume(
         reminder.id, expected_user_id=reminder.user_id
     )
-    return {"reminder": updated.to_dict()}
+    return {"reminder": _compact_reminder(updated, details=True)}
 
 
 async def _skip_next_series(
@@ -756,7 +896,7 @@ async def _skip_next_series(
     updated = await _manager(hass).async_skip_next(
         reminder.id, expected_user_id=reminder.user_id
     )
-    return {"reminder": updated.to_dict()}
+    return {"reminder": _compact_reminder(updated, details=True)}
 
 
 async def _snooze(
@@ -782,7 +922,7 @@ async def _snooze(
             due=_parse_datetime(hass, args["due"]) if "due" in args else None,
             duration=timedelta(minutes=args["minutes"]) if "minutes" in args else None,
         )
-    return {"reminder": updated.to_dict()}
+    return {"reminder": _compact_reminder(updated, details=True)}
 
 
 async def _acknowledge(
@@ -798,7 +938,7 @@ async def _acknowledge(
         occurrence_id=args.get("occurrence_id"),
         acknowledged_by=actor.id,
     )
-    return {"occurrence": occurrence.to_dict()}
+    return {"occurrence": _occurrence_result(occurrence)}
 
 
 async def _complete(
@@ -814,7 +954,7 @@ async def _complete(
         occurrence_id=args.get("occurrence_id"),
         completed_by=actor.id,
     )
-    return {"occurrence": occurrence.to_dict()}
+    return {"occurrence": _occurrence_result(occurrence)}
 
 
 async def _fire_named_trigger(
@@ -846,7 +986,26 @@ async def _history(
     )
     next_offset = args.get("offset", 0) + len(rows)
     return {
-        "history": rows,
+        "history": [
+            {
+                "reminder_id": row["reminder_id"],
+                "title": row["title"],
+                "occurrence": {
+                    key: row["occurrence"][key]
+                    for key in (
+                        "id",
+                        "status",
+                        "due",
+                        "scheduled_due",
+                        "delivered_at",
+                        "completed_at",
+                        "acknowledged_at",
+                    )
+                    if row["occurrence"].get(key) is not None
+                },
+            }
+            for row in rows
+        ],
         "total": total,
         "next_offset": next_offset,
         "has_more": next_offset < total,

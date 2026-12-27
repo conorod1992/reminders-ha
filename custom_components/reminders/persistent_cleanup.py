@@ -6,11 +6,13 @@ import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from homeassistant.core import Event, HomeAssistant, callback
 
 from .const import DOMAIN, LIFECYCLE_EVENT
+from .mobile_cleanup import MobileReceipt
 from .models import OccurrenceStatus, Reminder
 from .storage import DurableStore
 
@@ -105,12 +107,24 @@ class PersistentCleanupCoordinator:
         self._lock = asyncio.Lock()
         self._tracked: dict[str, _TrackedNotification] = {}
         self._pending: dict[str, _CleanupIntent] = {}
+        self._mobile: set[MobileReceipt] = set()
+        self._mobile_retry_at: dict[MobileReceipt, float] = {}
+        self._mobile_task: asyncio.Task[None] | None = None
+        self._committed: Mapping[str, Reminder] | None = None
+        self._mobile_dirty = False
 
     async def async_load(self) -> None:
         """Restore durable notification IDs and unfinished cleanup intents."""
         raw = await self._store.async_load()
         if not isinstance(raw, dict):
             return
+        receipts = raw.get("mobile", [])
+        if isinstance(receipts, list):
+            self._mobile.update(
+                item
+                for raw_item in receipts
+                if (item := MobileReceipt.from_dict(raw_item))
+            )
         tracked = raw.get("tracked", {})
         pending = raw.get("pending", {})
         if isinstance(tracked, dict):
@@ -123,6 +137,76 @@ class PersistentCleanupCoordinator:
                 pending_item = _CleanupIntent.from_dict(value)
                 if isinstance(notification_id, str) and pending_item is not None:
                     self._pending[notification_id] = pending_item
+
+    async def async_track_mobile(self, receipt: MobileReceipt) -> None:
+        """A successful provider call stays successful if cleanup storage fails."""
+        async with self._lock:
+            if receipt in self._mobile:
+                return
+            self._mobile.add(receipt)
+            try:
+                await self._async_save_locked()
+            except Exception:
+                _LOGGER.exception("Unable to save a mobile notification receipt")
+        if self._committed is not None:
+            self.schedule_mobile_cleanup(self._committed)
+
+    def schedule_mobile_cleanup(self, reminders: Mapping[str, Reminder]) -> None:
+        """Run service calls outside the state lock, after the durable transition."""
+        self._committed = reminders
+        if not self._mobile:
+            return
+        self._mobile_dirty = True
+        if self._mobile_task is not None:
+            return
+        work = self._async_clear_resolved()
+        try:
+            self._mobile_task = self._hass.async_create_task(
+                work, "reminders clear mobile notifications", eager_start=False
+            )
+        except Exception:
+            work.close()
+            _LOGGER.exception("Unable to schedule mobile notification cleanup")
+
+    async def _async_clear_resolved(self) -> None:
+        try:
+            while self._mobile_dirty and self._committed is not None:
+                self._mobile_dirty = False
+                now = monotonic()
+                resolved = [
+                    receipt
+                    for receipt in self._mobile
+                    if self._mobile_retry_at.get(receipt, 0) <= now
+                    and receipt.resolved(self._committed)
+                ]
+                cleared: set[MobileReceipt] = set()
+                for index in range(0, len(resolved), 4):
+                    batch = resolved[index : index + 4]
+                    results = await asyncio.gather(
+                        *(item.async_clear(self._hass) for item in batch)
+                    )
+                    for item, ok in zip(batch, results, strict=True):
+                        if ok:
+                            cleared.add(item)
+                            self._mobile_retry_at.pop(item, None)
+                        else:
+                            # Rate-limit retries for disconnected services.
+                            self._mobile_retry_at[item] = monotonic() + 300
+                if cleared:
+                    async with self._lock:
+                        self._mobile.difference_update(cleared)
+                        await self._async_save_locked()
+        except Exception:
+            _LOGGER.exception("Unable to finish mobile notification cleanup")
+        finally:
+            self._mobile_task = None
+
+    async def async_stop(self) -> None:
+        """Leave unresolved cleanup in durable storage for the next load."""
+        self._committed = None
+        if self._mobile_task is not None:
+            self._mobile_task.cancel()
+            await asyncio.gather(self._mobile_task, return_exceptions=True)
 
     async def async_track(
         self,
@@ -269,6 +353,7 @@ class PersistentCleanupCoordinator:
 
     async def async_reconcile(self, reminders: Mapping[str, Reminder]) -> None:
         """Repair cleanup intents after restart and discard uncommitted intents."""
+        self.schedule_mobile_cleanup(reminders)
         async with self._lock:
             pending_snapshot = dict(self._pending)
             tracked_snapshot = dict(self._tracked)
@@ -380,6 +465,7 @@ class PersistentCleanupCoordinator:
     async def _async_save_locked(self) -> None:
         await self._store.async_save(
             {
+                "mobile": [item.to_dict() for item in self._mobile],
                 "tracked": {
                     notification_id: item.to_dict()
                     for notification_id, item in self._tracked.items()
@@ -430,6 +516,22 @@ async def async_abandon_failed_persistent_create(
     if coordinator is None:
         return
     await coordinator.async_abandon_failed_create(reminder_id, notification_id)
+
+
+async def async_track_mobile_delivery(
+    hass: HomeAssistant, receipt: MobileReceipt
+) -> None:
+    coordinator = _coordinator(hass)
+    if coordinator is not None:
+        await coordinator.async_track_mobile(receipt)
+
+
+def schedule_mobile_cleanup(
+    hass: HomeAssistant, reminders: Mapping[str, Reminder]
+) -> None:
+    coordinator = _coordinator(hass)
+    if coordinator is not None:
+        coordinator.schedule_mobile_cleanup(reminders)
 
 
 async def async_prepare_persistent_cleanup(

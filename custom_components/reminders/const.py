@@ -3,6 +3,7 @@
 from typing import Final
 
 DOMAIN: Final = "reminders"
+SATELLITE_OWNERS: Final = "satellite_owners"
 STORAGE_KEY: Final = f"{DOMAIN}.storage"
 STORAGE_VERSION: Final = 1
 STORAGE_MINOR_VERSION: Final = 8

@@ -120,6 +120,7 @@ class InteropReminderManager(NativeReminderManager):
         *,
         occurrence_id: str | None = None,
         external_action_id: str | None = None,
+        delivery: dict[str, Any] | None = None,
     ) -> None:
         """Publish the backwards-compatible versioned interoperability event."""
         bus = getattr(self._hass, "bus", None)
@@ -173,4 +174,6 @@ class InteropReminderManager(NativeReminderManager):
             ]
         if external_action_id is not None:
             payload["external_action_id"] = external_action_id
+        if delivery is not None:
+            payload["delivery"] = delivery
         fire(LIFECYCLE_EVENT, payload)
