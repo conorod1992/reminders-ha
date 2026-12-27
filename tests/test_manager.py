@@ -105,7 +105,11 @@ async def test_external_metadata_filters_and_lifecycle_events(
     ]
     occurrence = (await manager.async_get(reminder.id)).occurrence_history[-1]
     await manager.async_acknowledge(reminder.id, occurrence_id=occurrence.id)
-    assert bus.events == [
+    assert [payload["action"] for _, payload in bus.events] == [
+        "delivered",
+        "acknowledged",
+    ]
+    assert bus.events[1:] == [
         (
             "reminders_lifecycle",
             {

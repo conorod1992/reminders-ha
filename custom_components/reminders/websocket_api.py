@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from datetime import timedelta
 from functools import wraps
 from typing import Any, cast
@@ -42,8 +44,10 @@ from .recurrence import (
     preview_occurrences,
 )
 from .services import (
+    PREFERENCE_FIELDS,
     _parse_datetime,
     _policy_from_data,
+    _recurrence_edits,
     _recurrence_from_data,
     _source_from_data,
 )
@@ -51,6 +55,28 @@ from .triggers.models import TriggerDefinition, TriggerValidationError
 from .validation import vol
 
 COMMAND_PREFIX = f"{DOMAIN}/"
+_PANEL_LISTENERS = f"{DOMAIN}_panel_listeners"
+_LOGGER = logging.getLogger(__name__)
+
+
+@callback
+def async_bind_panel_subscriptions(
+    hass: HomeAssistant, manager: ReminderManager
+) -> None:
+    """WebSocket connections outlive a manager. Reattach and invalidate on reload."""
+    listeners: dict[Callable[[frozenset[str] | None], None], Callable[[], None]] = (
+        hass.data.setdefault(_PANEL_LISTENERS, {})
+    )
+    for listener, unsubscribe in tuple(listeners.items()):
+        unsubscribe()
+        listeners[listener] = manager.async_subscribe(listener)
+        try:
+            listener(None)
+        except Exception:
+            listeners.pop(listener)()
+            _LOGGER.debug("Could not refresh a disconnected Reminders panel")
+
+
 POLICY_SCHEMA: dict[Any, Any] = {
     vol.Optional("delivery_mode", default="default"): vol.In(("default", "custom")),
     vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
@@ -363,6 +389,8 @@ UPDATE_SCHEMA: dict[Any, Any] = {
     ),
     vol.Optional("due"): cv.string,
     vol.Optional("user_id"): cv.string,
+    vol.Optional("repeat_schedule"): cv.boolean,
+    vol.Optional("restore_schedule"): cv.boolean,
     vol.Optional("first_reminder"): cv.string,
     vol.Optional("frequency"): vol.In(tuple(RecurrenceFrequency)),
     vol.Optional("interval"): vol.All(vol.Coerce(int), vol.Range(min=1)),
@@ -475,23 +503,7 @@ async def websocket_update(
     }
     if policy_keys.intersection(msg):
         changes["delivery_policy"] = _policy_from_data(msg)
-    recurrence_keys = {
-        "first_reminder",
-        "frequency",
-        "interval",
-        "weekdays",
-        "day_of_month",
-        "timezone",
-        "monthly_mode",
-        "monthly_weekday",
-        "monthly_week",
-        "end_date",
-        "occurrence_count",
-    }
-    if recurrence_keys.intersection(msg):
-        if reminder.recurrence is None:
-            raise HomeAssistantError("Recurrence fields require a recurring reminder")
-        changes["recurrence"] = _recurrence_from_data(hass, msg, reminder.recurrence)
+    changes.update(_recurrence_edits(hass, msg, reminder))
     updated = await manager.async_update(
         reminder.id, expected_user_id=reminder.user_id, **changes
     )
@@ -587,29 +599,16 @@ async def websocket_snooze(
         )
     manager = _manager(hass)
     reminder = await async_get_authorized(manager, connection.user, msg["reminder_id"])
-    if msg.get("occurrence_id"):
-        if msg.get("wait_for_next_trigger"):
-            raise HomeAssistantError("An occurrence snooze requires a time")
-        duration = (
-            timedelta(seconds=msg["duration_seconds"])
-            if "duration_seconds" in msg
-            else _parse_datetime(hass, msg["due"]) - dt_util.utcnow()
-        )
-        updated = await manager.async_snooze_occurrence(
-            reminder.id,
-            msg["occurrence_id"],
-            duration,
-            expected_user_id=reminder.user_id,
-        )
-        if updated is None:
-            raise HomeAssistantError("Occurrence is no longer available to snooze")
-    elif msg.get("wait_for_next_trigger"):
+    if msg.get("wait_for_next_trigger"):
+        if any(key in msg for key in ("occurrence_id", "due", "duration_seconds")):
+            raise HomeAssistantError("Wait for next trigger cannot also snooze a time")
         updated = await manager.async_wait_for_next_trigger(
             reminder.id, expected_user_id=reminder.user_id
         )
     else:
         updated = await manager.async_snooze(
             reminder.id,
+            occurrence_id=msg.get("occurrence_id"),
             expected_user_id=reminder.user_id,
             due=_parse_datetime(hass, msg["due"]) if "due" in msg else None,
             duration=(
@@ -790,34 +789,8 @@ async def websocket_get_preferences(
 @websocket_command(
     {
         vol.Required("type"): f"{COMMAND_PREFIX}set_preferences",
-        vol.Optional("user_id"): cv.string,
-        vol.Required("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("mobile_app_services", default=[]): vol.All(
-            cv.ensure_list, [cv.string]
-        ),
-        vol.Optional("voice_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("require_acknowledgement"): cv.boolean,
+        **PREFERENCE_FIELDS,
         vol.Optional("configured", default=True): cv.boolean,
-        vol.Optional("history_retention_days"): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=3650)
-        ),
-        vol.Optional("history_max_occurrences"): vol.All(
-            vol.Coerce(int), vol.Range(min=10, max=5000)
-        ),
-        vol.Optional("quiet_hours_enabled"): cv.boolean,
-        vol.Optional("quiet_hours_start"): cv.time,
-        vol.Optional("quiet_hours_end"): cv.time,
-        vol.Optional("quiet_hours_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-        vol.Optional("quiet_hours_fallback_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
     }
 )
 @async_response
@@ -828,26 +801,10 @@ async def websocket_set_preferences(
     user_id = await async_resolve_target_user(hass, connection.user, msg.get("user_id"))
     preferences = await _manager(hass).async_set_user_preferences(
         user_id,
-        DeliveryPolicy(
-            channels=tuple(msg["channels"]),
-            notify_targets=tuple(msg["notify_targets"]),
-            mobile_app_services=tuple(msg["mobile_app_services"]),
-            voice_targets=tuple(msg["voice_targets"]),
-        ),
         **{
-            key: msg[key]
-            for key in (
-                "require_acknowledgement",
-                "configured",
-                "history_retention_days",
-                "history_max_occurrences",
-                "quiet_hours_enabled",
-                "quiet_hours_start",
-                "quiet_hours_end",
-                "quiet_hours_channels",
-                "quiet_hours_fallback_channels",
-            )
-            if key in msg
+            key: value
+            for key, value in msg.items()
+            if key not in {"id", "type", "user_id"}
         },
     )
     connection.send_result(
@@ -920,11 +877,23 @@ def websocket_subscribe(
     """Subscribe to relevant invalidations, never reminder contents."""
 
     @callback
-    def changed(user_ids: frozenset[str]) -> None:
-        if connection.user.is_admin or connection.user.id in user_ids:
+    def changed(user_ids: frozenset[str] | None) -> None:
+        if (
+            user_ids is None
+            or connection.user.is_admin
+            or connection.user.id in user_ids
+        ):
             connection.send_event(msg["id"], {"changed": True})
 
-    connection.subscriptions[msg["id"]] = _manager(hass).async_subscribe(changed)
+    listeners = hass.data.setdefault(_PANEL_LISTENERS, {})
+    listeners[changed] = _manager(hass).async_subscribe(changed)
+
+    @callback
+    def unsubscribe() -> None:
+        if remove := listeners.pop(changed, None):
+            remove()
+
+    connection.subscriptions[msg["id"]] = unsubscribe
     connection.send_result(msg["id"])
 
 

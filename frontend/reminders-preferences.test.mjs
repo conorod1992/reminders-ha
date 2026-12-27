@@ -52,6 +52,8 @@ test("saving ordinary preferences omits hidden advanced quiet-hours overrides", 
   const entries = {
     "[name=require_acknowledgement]": { checked: true },
     "[name=quiet_enabled]": { checked: true },
+    "[name=quiet_hold]": { checked: true },
+    "[name=remove_finished]": { checked: true },
     "[name=quiet_start]": { value: "23:00" },
     "[name=quiet_end]": { value: "07:00" },
     "[name=retention_days]": { value: "90" },
@@ -65,4 +67,6 @@ test("saving ordinary preferences omits hidden advanced quiet-hours overrides", 
   assert.equal(payload.quiet_hours_channels, undefined);
   assert.equal(payload.quiet_hours_fallback_channels, undefined);
   assert.equal(payload.quiet_hours_enabled, true);
+  assert.equal(payload.quiet_hours_hold, true);
+  assert.equal(payload.remove_finished_one_time, true);
 });

@@ -3,9 +3,10 @@
 from typing import Final
 
 DOMAIN: Final = "reminders"
+SATELLITE_OWNERS: Final = "satellite_owners"
 STORAGE_KEY: Final = f"{DOMAIN}.storage"
-STORAGE_VERSION: Final = 1
-STORAGE_MINOR_VERSION: Final = 8
+STORAGE_VERSION: Final = 2
+STORAGE_MINOR_VERSION: Final = 1
 
 MOBILE_ACTION_EVENT: Final = "mobile_app_notification_action"
 MOBILE_ACTION_PREFIX: Final = "REMINDERS_"

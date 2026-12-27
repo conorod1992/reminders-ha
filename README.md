@@ -279,13 +279,23 @@ Default retention is:
 - **90 days**
 - **250 occurrences per reminder**
 
-Both can be changed in Preferences.
+In Preferences, choose a whole number from 1 to 3,650 days and from 10 to 5,000 occurrences per reminder.
 
 Pending deliveries, context waits, snoozes, in-flight attempts and occurrences still awaiting dismissal, manual completion or an external action are protected. They can exceed the count limit until resolved. A late completion or dismissal ages from the time of that action.
 
 History hides expired entries on read. Reminders prunes saved history at startup, on affected writes and on the first write after a day has passed since the last full check. Reducing either limit can immediately remove older entries. A reminder keeps its identity and original schedule when its last resolved row expires.
 
 Deleting a reminder also deletes its stored history.
+
+**Remove finished one-time reminders after the history period** is off by default. Enable it in **Preferences → Quiet hours and history** or set `remove_finished_one_time: true` using `reminders.set_user_preferences`. Only local one-time reminders are eligible. The period starts from the most recent edit, delivery or resolution. A scheduled cleanup runs even without new edits. Turning it on or shortening the history period can permanently remove older reminders right away. Repeating, triggered, externally managed and failed reminders stay available, as do outstanding actions.
+
+The preferences action updates only the fields you send. For example, `quiet_hours_enabled: false` works on its own. Supply an empty list to clear an individual destination list. Each enabled phone or voice channel still needs an appropriate target.
+
+### Optional household summary
+
+The **Reminders next due** sensor is disabled by default. Enable it in **Settings → Devices & services → Entities** if you want to use it in a dashboard or automation. Its timestamp is the earliest scheduled send across all owners, including snoozes and follow-ups. The state is unknown when no send is scheduled. Maintenance timers, expiry and triggers still waiting for a match do not supply a date.
+
+The `attention_count` attribute counts reminders in **Needs attention**, once per reminder. The sensor omits titles, messages, owners, IDs, destinations and trigger details. **Everyone with access to the sensor can see household timing and counts.** Home Assistant can record those values when the entity is enabled.
 
 ## Delivery methods
 
@@ -295,7 +305,7 @@ Supported methods are:
 
 ### Home Assistant notification
 
-Uses Home Assistant persistent notifications.
+Uses Home Assistant persistent notifications. For repeated alerts that require no action, only the most recent successful Home Assistant alert stays visible. Reminders keeps individual alerts that still need a response. A failed send to Home Assistant does not replace the previous successful alert.
 
 Technical channel name:
 
@@ -340,9 +350,11 @@ By default, quiet hours:
 - allow persistent notifications to continue
 - add a persistent notification as a fallback when a selected voice reminder is suppressed
 
-Quiet hours do **not** move the reminder to a later time.
+With the default behavior, the reminder remains due at its scheduled time. History records which channels were suppressed.
 
-The reminder is still considered due at its scheduled time. Its history records which delivery methods were suppressed.
+For a later announcement, enable **Hold until quiet hours end** in Preferences or set `quiet_hours_hold: true` in `reminders.set_user_preferences`. If any selected channel is quiet, the entire notification waits until the end of the window. This avoids duplicate alerts on the other channels. Fallback channels are unused for that send. The start and end must differ.
+
+A held alert survives a restart and does not use a repeat attempt while waiting. The original recurring schedule stays anchored. A trigger’s expiry still applies. A delivery condition that already released an occurrence does not have to fire again. Changing the window recalculates held times in Home Assistant’s time zone, including daylight-saving transitions.
 
 Urgent reminders can optionally bypass quiet hours.
 
@@ -353,6 +365,12 @@ Preferences shows the quiet and fallback channels. Use `reminders.set_user_prefe
 Repeating reminders stay tied to the date and time you originally choose.
 
 Snoozing a reminder or receiving it late does not gradually shift future occurrences.
+
+After delivery, **Snooze** repeats the notification you just received and keeps the next scheduled date. This also applies when a late retry arrives after a newer scheduled date. When several alerts are waiting, use the buttons beside a specific date or supply its `occurrence_id` to `reminders.snooze` or `reminders.complete`. **Done now** explicitly selects the upcoming task.
+
+Use **Restore original time** to undo a snooze on the current scheduled reminder. If that time has passed, the normal overdue rules apply. To do the same with `reminders.update`, set `restore_schedule: true` without other schedule fields. Sending the same schedule again still preserves a snooze.
+
+To switch between one time and repeating, edit **Repeat this reminder**. Resume a paused series first. Change externally managed schedules at their source. In `reminders.update`, use `repeat_schedule: true` with `first_reminder` and `frequency`, or `repeat_schedule: false` with `due`. The reminder keeps its history.
 
 Supported patterns include:
 
@@ -434,7 +452,7 @@ Example:
 
 Before delivery, automatic completion cancels that occurrence.
 
-After delivery, it can resolve an occurrence that was still waiting for acknowledgement.
+For repeating reminders, **Complete when** can complete the next scheduled occurrence up to one hour early. During the hour after a delivery, it can record that task as completed even without required dismissal. This includes the final date of a series. A late snooze counts from when it actually arrived. An outstanding dismissal or snoozed retry can still be resolved later. A repeated event immediately after completing or dismissing a task cannot complete the next scheduled date.
 
 **Complete when** stays active for a snoozed notification, including when a newer date has already been completed. Resolving the older notification leaves the newer date alone.
 
@@ -577,7 +595,7 @@ Numeric triggers fire when the value crosses into the requested range rather tha
 
 Zone triggers use Home Assistant's normal zone/location handling.
 
-`unknown`, `unavailable`, missing, and non-numeric values are treated as non-matches.
+For built-in state and numeric triggers, reconnecting from a missing, `unknown` or `unavailable` state does not count as a transition. A numeric threshold requires two valid readings. If a **Deliver when** condition is already true at the due time, its minimum duration starts then. A device going offline interrupts the duration. Home Assistant automation triggers follow Home Assistant’s own rules.
 
 ### Already-matching behaviour
 
@@ -606,6 +624,8 @@ Triggered reminders support:
 For `every_trigger`, `while_awaiting_acknowledgement` controls whether a new trigger is skipped while an older occurrence still needs dismissal or whether a new occurrence may be delivered.
 
 Cooldown, start availability, expiry, duration matching, and already-matching behaviour are available under Advanced options.
+
+A timed snooze after a trigger delivery repeats the alert without another event. Choose **Wait for next trigger** to re-arm it instead. Before the first delivery, a timed snooze silences trigger matches until that time. Choose a time before the trigger expires. Reminders rejects a later snooze and keeps the alert available for dismissal. A trigger’s expiry ends new activations and outstanding timed snoozes. You can still dismiss a notification delivered before expiry.
 
 ## Triggered reminder actions
 
@@ -707,6 +727,8 @@ Depending on the reminder, these may include:
 Generic Notify entities receive the standard notification title/message only.
 
 If a selected Companion App service rejects the action payload, Reminders retries that same service once as a normal notification without buttons.
+
+After dismissal, completion, snooze, transfer or deletion, Reminders asks the original Companion App services to clear the matching notification. It tracks only services that accepted a tagged alert. It checks the original owner’s permission again before sending the clear request. Generic notify entities and plain-text fallbacks have no removable tag. If a clear request fails in Home Assistant, Reminders retries after 5, 10 and 20 minutes. Later edits or a reload can retry outstanding requests. Clearing depends on device connectivity and Companion App support.
 
 No Home Assistant automation is required to handle these actions.
 
@@ -825,7 +847,7 @@ data:
 response_variable: delivery_test
 ```
 
-The response includes successful and failed delivery methods plus safe error summaries.
+The response includes successful and failed delivery methods plus safe error summaries. A channel can appear in both lists if only some targets accepted the message. Reminders checks for missing or unavailable notify entities, missing Companion App services and announcement support on Assist satellites. A successful result means Home Assistant accepted the request. Actual playback or receipt on a physical device cannot be verified. Announcements allow up to three minutes per satellite for speech preparation and playback.
 
 ## Using Reminders with conversation agents
 
@@ -860,7 +882,17 @@ Normal Home Assistant ownership rules still apply.
 
 An ordinary user cannot read or change another user's reminders.
 
-If a title matches zero reminders or more than one reminder, the tool does not guess. It returns enough safe information for the conversation agent to ask a follow-up question.
+If a title matches zero reminders or more than one reminder, the tool asks for clarification. A partial title can suggest candidates. It cannot authorize an edit. For a date range, the list includes the earliest matching date of each series, even if an earlier occurrence is still pending. A projected date appears as `forecast: true`. The real schedule remains unchanged.
+
+When you snooze a delivered repeating reminder, the confirmation gives the retry time in `snoozed_until`. The regular series keeps its own `due` date. Upcoming and voice lists put the earliest alert first. A committed snooze is never labelled as a forecast. If manual completion is enabled, marking a snoozed notification done completes that occurrence. When several alerts need action, select the date you want to complete.
+
+Tool responses contain a compact summary. Use the details tool for the message, recurrence and up to five outstanding dates, or page through history. Tool responses exclude mobile action tokens, delivery destinations and raw trigger payloads.
+
+### Assist satellites without a signed-in user
+
+An administrator can open **Settings → Devices & services → Reminders → Configure**, choose a satellite and assign an active Home Assistant account. Save each assignment separately. Choose **Remove assignment** to revoke access. The change applies to the next request.
+
+**Anyone within speaking distance of an assigned satellite may read, create, change or delete that account’s reminders.** Only assign trusted devices. Mapping an administrator grants access to that account’s reminders only. A signed-in request always uses the signed-in user. Missing, disabled or unassigned satellites have no fallback identity. The conversation agent must pass Home Assistant’s Assist device ID to the Reminders tools.
 
 ## Integration developer support
 
@@ -917,7 +949,7 @@ Reminders atomically removes stale **externally managed** reminders for that sco
 
 Rule configuration is validated before an atomic save. Delivery triggers apply to scheduled reminders. Removing the last delivery trigger releases an existing wait and checks any remaining conditions immediately. On triggered reminders, delivery conditions are checked on each activation. A false result leaves the reminder armed for another hit.
 
-After a restart, a delivery that already passed its gates is retried using the same occurrence and fresh permission checks. A missed-occurrence skip policy only applies to work that had not been claimed. If a provider accepted the original send before Home Assistant could record its result, the retry can produce a duplicate.
+A normal integration reload waits for active notification calls to finish and saves their results. After a restart, a delivery that already passed its gates is retried using the same occurrence and fresh permission checks. A missed-occurrence skip policy only applies to work that had not been claimed. If a provider accepted the original send before Home Assistant could record its result, the retry can produce a duplicate.
 
 ### External actions
 
@@ -947,13 +979,9 @@ They can coexist with Snooze and Dismiss.
 
 ### Lifecycle events
 
-Dismissal, manual completion, automatic completion, snooze, pause/resume, skip, external action selection, expiry, and deletion can fire the:
+The `reminders_lifecycle` event reports delivery, dismissal, manual or automatic completion, snooze, pause/resume, skip, external action selection, expiry and deletion.
 
-```text
-reminders_lifecycle
-```
-
-Home Assistant event.
+For an initial delivery, a snoozed retry or a follow-up, the event fires after the result is saved. Its `action` is `delivered` if any channel accepted the request and `failed` if none did. The `delivery` object gives `succeeded_channels`, `failed_channels`, `suppressed_channels` and the optional `repeat_attempt` number. To detect a partial failure, check `failed_channels` on a delivered event. A test notification does not create an event.
 
 The current event schema is versioned with `schema_version: 1`. Its safe payload can include:
 
@@ -1068,7 +1096,9 @@ Diagnostics deliberately exclude:
 
 ## Storage and migration
 
-Storage schema 1.8 includes:
+**Back up the full Home Assistant configuration before upgrading.** This release migrates the storage format automatically. To roll back to an older version, restore the matching pre-upgrade backup as well. Older versions cannot read the new format.
+
+Storage schema 2.1 includes:
 
 - anchored recurrence patterns and limits
 - per-user delivery, dismissal, history, and quiet-hours preferences
@@ -1080,11 +1110,21 @@ Storage schema 1.8 includes:
 - durable trigger-duration waits
 - external source metadata and native rule configuration
 
-Migration from storage versions 1.0–1.7 preserves compatible reminder data, including IDs, owners, content, due times, recurrence anchors, source metadata, and existing history.
+Migration from storage versions 1.0–1.8 preserves compatible reminder data, including IDs, owners, content, due times, recurrence anchors, source metadata, and existing history.
 
 Migration also supplies conservative defaults for features introduced after older schemas, including acknowledgement, quiet hours, trigger lifecycle state, escalation, mobile actions, and durable trigger-duration tracking.
 
-Malformed individual records are isolated rather than causing the entire Reminders store to be discarded.
+The main file, `.storage/reminders.storage`, keeps the live schedule, current occurrences, outstanding work and preferences. Older resolved rows from the same reminder can live in a separate file under `.storage/reminders.history/`. A title edit does not rewrite these files. Each changed file is saved before the main file is atomically replaced. Unused files can then be removed. The full history is still available to the panel, actions and conversation tools subject to the same owner and retention rules.
+
+Back up and restore these together with `.storage/reminders.persistent_cleanup`, which tracks notification cleanup. For a manual filesystem copy, stop Home Assistant first.
+
+### Storage recovery
+
+If Home Assistant reports a Reminders write failure in **Settings → System → Repairs**, check free space, permissions and the logs. Retry any rejected edit after fixing the problem. A successful write to the affected store clears its notice. Overdue work retries with bounded backoff. A temporary I/O failure during setup asks Home Assistant to retry the entry.
+
+If a reminder or preference cannot be parsed, it stays out of the scheduler and the panel. Its raw record remains in the original file until the next save, which moves it into the private `data.quarantine` section of `.storage/reminders.storage`. The Repairs notice stays active while quarantined records exist. If a user's preferences are unreadable, Reminders suspends automatic history deletion for that user until valid preferences are restored or saved. The panel still applies the default history display limits in the meantime. Back up the entire configuration, including hidden files. Restore from a known good backup or, with Home Assistant stopped, have an administrator examine the quarantined records offline. Correct and move each record back to its original collection under its original ID, taking care to preserve newer edits. Remove recovered copies from quarantine and restart. Never post raw storage files publicly. Invalid collection layouts block loading to prevent an empty overwrite.
+
+If an individual history file is missing, damaged or belongs to a different reminder, its older rows are unavailable. Live deliveries and intact histories remain usable. A Repairs notice appears, and Reminders preserves the reference in `data.quarantine` under `history_files` on the next save. Restore a matching full backup for recovery. Avoid manually combining history from different snapshots.
 
 ## Deliberate limitations
 
@@ -1136,8 +1176,8 @@ npm run lint
 npm test
 ```
 
-Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
+Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves, history file sizes and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
 
-CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
+CI covers HA 2026.7.0, 2026.9.4, 2026.10.4, 2026.11.3 and the current pinned release, including a real disk and persistent notification recovery test. A non-blocking job checks the newest compatible Home Assistant package including pre-releases. CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
 
 See [LICENSE](LICENSE).

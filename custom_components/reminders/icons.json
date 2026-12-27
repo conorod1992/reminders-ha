@@ -1,4 +1,9 @@
 {
+  "entity": {
+    "sensor": {
+      "summary": {"default": "mdi:bell-clock"}
+    }
+  },
   "services": {
     "acknowledge": {"service": "mdi:check-circle"},
     "complete": {"service": "mdi:check-bold"},

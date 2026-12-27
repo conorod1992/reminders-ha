@@ -10,6 +10,44 @@
       }
     }
   },
+  "options": {
+    "abort": {
+      "no_satellites": "Add an Assist satellite in Home Assistant before assigning an owner."
+    },
+    "error": {
+      "unavailable_assignment": "Choose an enabled satellite and an active user, or remove the assignment."
+    },
+    "step": {
+      "init": {
+        "title": "Assign an Assist satellite",
+        "description": "Anyone speaking to this satellite can read, change and delete this owner's reminders when Assist has no signed-in user. Only assign trusted devices. Signed-in users keep their own identity.",
+        "data": {
+          "device_id": "Satellite and current owner",
+          "user_id": "Owner for unsigned voice requests"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "summary": {
+        "name": "Reminders next due",
+        "state_attributes": {
+          "attention_count": {"name": "Reminders needing attention"}
+        }
+      }
+    }
+  },
+  "issues": {
+    "storage_write": {
+      "title": "Reminders could not save changes",
+      "description": "Check free disk space, file permissions and the Home Assistant logs. Retry the edit after correcting the problem. Due reminders may be delayed until a save succeeds."
+    },
+    "unreadable_records": {
+      "title": "Some Reminders data could not be loaded",
+      "description": "Some reminders, preferences or saved history are unreadable. Reminders preserves the affected records or history references for recovery. Make a backup and follow the storage recovery instructions in the Reminders README."
+    }
+  },
   "services": {
     "create": {
       "description": "Create a one-time reminder with optional delivery, acknowledgement, and quiet-hours overrides.",
@@ -109,9 +147,11 @@
       "name": "Select external reminder action"
     },
     "set_user_preferences": {
-      "description": "Set a user's live delivery, acknowledgement, quiet-hours, and history defaults.",
+      "description": "Updates only the supplied settings. An empty list clears the corresponding destinations.",
       "fields": {
         "channels": {"description": "Default logical channels.", "name": "Channels"},
+        "remove_finished_one_time": {"description": "Permanently remove finished local one-time reminders after the history period. Older reminders may be removed immediately.", "name": "Remove finished one-time reminders"},
+        "quiet_hours_hold": {"description": "Delay the whole notification when any of its channels are quiet.", "name": "Hold until quiet hours end"},
         "notify_targets": {"description": "Notify entities for phone delivery.", "name": "Notify targets"},
         "mobile_app_services": {"description": "Explicit Companion App notify services for actions.", "name": "Companion App services"},
         "user_id": {"description": "User; defaults to the authenticated user.", "name": "User"},
@@ -133,6 +173,7 @@
     "snooze": {
       "description": "Reschedule a reminder to an absolute time or by a duration.",
       "fields": {
+        "occurrence_id": {"description": "Select one delivered notification.", "name": "Occurrence ID"},
         "due": {"description": "New absolute due time.", "name": "Due"},
         "duration": {"description": "Duration from now.", "name": "Duration"},
         "reminder_id": {"description": "Reminder UUID.", "name": "Reminder ID"}
@@ -142,6 +183,8 @@
     "update": {
       "description": "Edit a reminder and recalculate scheduling.",
       "fields": {
+        "repeat_schedule": {"description": "Supply a first reminder and frequency to start repeating or a due time to stop.", "name": "Repeat this reminder"},
+        "restore_schedule": {"description": "Undo a snooze on the current scheduled occurrence.", "name": "Restore original time"},
         "channels": {"description": "Logical channels for a custom delivery policy.", "name": "Channels"},
         "delivery_mode": {"description": "Use the user's live defaults or a custom policy.", "name": "Delivery mode"},
         "day_of_month": {"description": "New monthly calendar day.", "name": "Day of month"},

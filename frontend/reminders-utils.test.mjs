@@ -295,3 +295,10 @@ test("saved instants retain seconds and distinguish the two Dublin clock-change 
   assert.match(first, /GMT\+1/);
   assert.match(second, /GMT(?:\+0)?$/);
 });
+
+test("a snoozed notification appears under its next alert date without moving the series", () => {
+  const now = Date.parse("2032-03-14T08:01:00Z");
+  const task = { status: "pending", activation_type: "time", due: "2032-03-15T08:00:00Z" };
+  assert.equal(upcomingSection({ ...task, next_snooze_due: "2032-03-14T08:10:00Z" }, "UTC", now), "Today");
+  assert.equal(upcomingSection({ ...task, next_snooze_due: "2032-03-16T08:10:00Z" }, "UTC", now), "Tomorrow");
+});

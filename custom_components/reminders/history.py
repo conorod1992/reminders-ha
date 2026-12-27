@@ -11,6 +11,7 @@ from .models import (
     Occurrence,
     OccurrenceStatus,
     Reminder,
+    ReminderStatus,
     UserPreferences,
 )
 
@@ -49,7 +50,7 @@ def history_page(
                 or (before is not None and item.scheduled_due > before)
                 or (
                     _history_timestamp(item) < cutoff
-                    and not _is_outstanding(reminder, item)
+                    and not is_outstanding(reminder, item)
                 )
             ):
                 continue
@@ -121,7 +122,7 @@ def prune_history(
     protected: set[str] = set()
     retained: list[Occurrence] = []
     for item in reminder.occurrence_history:
-        if _is_outstanding(reminder, item):
+        if is_outstanding(reminder, item):
             protected.add(item.id)
         elif _history_timestamp(item) < cutoff:
             continue
@@ -148,7 +149,7 @@ def prune_history(
     )
 
 
-def _is_outstanding(reminder: Reminder, item: Occurrence) -> bool:
+def is_outstanding(reminder: Reminder, item: Occurrence) -> bool:
     """Match the panel's actionable deliveries and protect outstanding claims."""
     return (
         item.status
@@ -177,3 +178,68 @@ def _history_timestamp(item: Occurrence) -> datetime:
         or item.delivered_at
         or item.scheduled_due
     )
+
+
+def finished_cleanup_at(
+    reminder: Reminder, preferences: UserPreferences | None
+) -> datetime | None:
+    """Expire local one-offs only after every action and retention window closes."""
+    if (
+        preferences is None
+        or not preferences.remove_finished_one_time
+        or not 1 <= preferences.history_retention_days <= 3650
+        or reminder.recurrence is not None
+        or reminder.activation_type is not ActivationType.TIME
+        or reminder.paused
+        or reminder.managed_externally
+        or reminder.source is not None
+        or reminder.source_id is not None
+        or reminder.status
+        not in {
+            ReminderStatus.DELIVERED,
+            ReminderStatus.ACKNOWLEDGED,
+            ReminderStatus.COMPLETED,
+            ReminderStatus.EXPIRED,
+            ReminderStatus.SKIPPED,
+        }
+        or any(is_outstanding(reminder, item) for item in reminder.occurrence_history)
+        or (
+            reminder.status is ReminderStatus.DELIVERED
+            and not reminder.occurrence_history
+            and (reminder.allow_manual_completion or reminder.external_actions)
+        )
+    ):
+        return None
+    latest = max(
+        (
+            reminder.updated_at,
+            reminder.delivered_at or reminder.updated_at,
+            *(_history_timestamp(item) for item in reminder.occurrence_history),
+        )
+    )
+    try:
+        return latest + timedelta(days=preferences.history_retention_days)
+    except OverflowError:
+        return None
+
+
+def attention_reason(reminder: Reminder) -> str | None:
+    """Return why a reminder currently needs user attention, if it does."""
+    if reminder.status is ReminderStatus.FAILED:
+        return "delivery_failed"
+    if reminder.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT or any(
+        item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        for item in reminder.occurrence_history
+    ):
+        return "awaiting_acknowledgement"
+    if (reminder.allow_manual_completion or reminder.external_actions) and (
+        reminder.status is ReminderStatus.DELIVERED
+        or any(
+            item.status is OccurrenceStatus.DELIVERED
+            for item in reminder.occurrence_history
+        )
+    ):
+        return "action_available"
+    if reminder.last_occurrence_status is ReminderStatus.FAILED:
+        return "recent_delivery_failed"
+    return None

@@ -13,6 +13,7 @@ from typing import Any
 from homeassistant.components.zone import in_zone
 from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.util import dt as dt_util
 
 from ..models import (
     Reminder,
@@ -126,9 +127,11 @@ class TriggerRegistry:
         """Evaluate durable state/numeric/zone conditions without firing."""
         if trigger.type is TriggerType.STATE:
             state = self._hass.states.get(trigger.entity_id or "")
-            if state is None:
+            if state is None or state.state in ("unknown", "unavailable"):
                 return False
             value = _observed(state, trigger.attribute)
+            if value in (None, "unknown", "unavailable"):
+                return False
             if trigger.to_value is not None:
                 return bool(value == trigger.to_value)
             if trigger.from_value is not None:
@@ -160,6 +163,7 @@ class TriggerRegistry:
             state = self._hass.states.get(trigger.entity_id or "")
             return (
                 state is not None
+                and state.state not in ("unknown", "unavailable")
                 and _observed(state, trigger.attribute) == observed_value
             )
         return self.condition_is_currently_matching(trigger)
@@ -238,11 +242,27 @@ class TriggerRegistry:
             await self._activate(entry, "duration_cancelled", {}, references=references)
             return
         trigger = entry.definition
+        # A restored sensor is an initial observation, not a threshold crossing.
+        if old_state.state in ("unknown", "unavailable") or new_state.state in (
+            "unknown",
+            "unavailable",
+        ):
+            await self._activate(entry, "duration_cancelled", {}, references=references)
+            return
         matched = False
         remains_matching = False
         if trigger.type is TriggerType.STATE:
             old_value = _observed(old_state, trigger.attribute)
             new_value = _observed(new_state, trigger.attribute)
+            if old_value in (None, "unknown", "unavailable") or new_value in (
+                None,
+                "unknown",
+                "unavailable",
+            ):
+                await self._activate(
+                    entry, "duration_cancelled", {}, references=references
+                )
+                return
             if old_value == new_value:
                 return
             matched = (
@@ -252,8 +272,10 @@ class TriggerRegistry:
         elif trigger.type is TriggerType.NUMERIC_STATE:
             old_number = _number(old_state, trigger.attribute)
             new_number = _number(new_state, trigger.attribute)
-            matched = not _numeric_matches(old_number, trigger) and _numeric_matches(
-                new_number, trigger
+            matched = (
+                old_number is not None
+                and not _numeric_matches(old_number, trigger)
+                and _numeric_matches(new_number, trigger)
             )
             remains_matching = _numeric_matches(new_number, trigger)
         elif trigger.type is TriggerType.ZONE:
@@ -405,7 +427,9 @@ def _subscriptions(reminder: Reminder) -> list[tuple[str, TriggerDefinition]]:
         and reminder.status is ReminderStatus.WAITING_FOR_CONTEXT
     ):
         result.append((f"{reminder.id}::deliver_when", reminder.deliver_when))
-    if reminder.complete_when is not None and reminder.completion_armed:
+    if reminder.complete_when is not None and reminder.completion_armed(
+        dt_util.utcnow()
+    ):
         result.append((f"{reminder.id}::complete_when", reminder.complete_when))
     return result
 
@@ -426,7 +450,11 @@ def _number(state: State | None, attribute: str | None) -> float | None:
     if state is None:
         return None
     value = _observed(state, attribute)
-    if value in (None, "unknown", "unavailable"):
+    if state.state in ("unknown", "unavailable") or value in (
+        None,
+        "unknown",
+        "unavailable",
+    ):
         return None
     try:
         result = float(value)

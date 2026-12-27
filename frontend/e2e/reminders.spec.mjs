@@ -356,11 +356,12 @@ test.describe("disposable preferences", () => {
     const original = (await callReminder(panel, "get_preferences")).preferences;
     try {
       const { preferences } = await callReminder(panel, "set_preferences", {
-        channels: ["persistent_notification"], quiet_hours_enabled: true,
+        channels: ["persistent_notification"], quiet_hours_enabled: true, quiet_hours_hold: true,
         quiet_hours_channels: ["phone", "voice"], quiet_hours_fallback_channels: [],
       });
       await panel.evaluate((element) => element._openPreferences(false));
       const dialog = panel.locator("dialog");
+      await expect(dialog.locator('[name="quiet_hold"]')).toBeChecked();
       await expect(dialog.locator(".quiet-summary")).toContainText("phone, voice");
       await expect(dialog.locator(".quiet-summary")).toContainText("Fallback: none");
       await dialog.locator(".save").click();
@@ -379,6 +380,31 @@ test.describe("disposable preferences", () => {
       await dialog.locator(".cancel").click();
       await expect(dialog).not.toBeVisible();
       expect((await callReminder(panel, "get_preferences")).preferences).toEqual(preferences);
+    } finally { await restore(panel, original); }
+  });
+
+  test("removing finished one-time reminders requires explicit confirmation", async ({ page }) => {
+    const panel = await openReminders(page);
+    const original = (await callReminder(panel, "get_preferences")).preferences;
+    try {
+      await callReminder(panel, "set_preferences", { remove_finished_one_time: false });
+      await panel.evaluate((element) => element._openPreferences(false));
+      const dialog = panel.locator("dialog");
+      await dialog.locator("details summary").click();
+      const remove = dialog.locator('[name="remove_finished"]');
+      await expect(remove).not.toBeChecked();
+      await remove.check();
+      page.once("dialog", async (prompt) => {
+        expect(prompt.message()).toMatch(/permanently remove finished one-time reminders/);
+        await prompt.dismiss();
+      });
+      await dialog.locator(".save").click();
+      await expect(dialog).toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences.remove_finished_one_time).toBe(false);
+      page.once("dialog", (prompt) => prompt.accept());
+      await dialog.locator(".save").click();
+      await expect(dialog).not.toBeVisible();
+      expect((await callReminder(panel, "get_preferences")).preferences).toEqual({ ...original, remove_finished_one_time: true });
     } finally { await restore(panel, original); }
   });
 
@@ -542,4 +568,191 @@ test.describe("account changes in a disposable panel", () => {
     await expect(dialog.locator(".channels")).toBeVisible();
     await dialog.locator(".cancel").click();
   });
+});
+
+test("restore a snoozed date and switch between one time and daily without losing rules", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const due = new Date(Date.now() + 2 * 86400000);
+  due.setUTCHours(13, 17, 43, 123);
+  const { reminder } = await callReminder(panel, "create_native_scheduled", {
+    title: "Convert " + Date.now(), due: due.toISOString(),
+    delivery_triggers: [{ trigger: "event", event_type: "reminders_test_wait" }],
+    delivery_conditions: [], completion_triggers: [],
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    await callReminder(panel, "snooze", { ...target, duration_seconds: 900 });
+    await panel.evaluate((element) => element._load());
+    const card = panel.locator(".card", { hasText: reminder.title });
+    const restore = card.getByRole("button", { name: "Restore original time" });
+    await expect(restore).toBeVisible();
+    await restore.click();
+    await expect.poll(async () => (await callReminder(panel, "get", target)).reminder.due).toBe(reminder.due);
+    let current = (await callReminder(panel, "get", target)).reminder;
+    for (const repeat of [true, false]) {
+      await panel.evaluate((element, record) => element._openReminderForm(record), current);
+      const dialog = panel.locator("dialog");
+      if (current.recurring) {
+        const activation = dialog.locator('[name="activation_type"]');
+        await activation.selectOption("trigger");
+        await activation.selectOption("time");
+        await expect(dialog.locator('[name="repeat"]')).toBeChecked();
+      }
+      await dialog.locator('[name="repeat"]').setChecked(repeat);
+      await dialog.locator('button[type="submit"]').click();
+      await expect(dialog).not.toBeVisible();
+      current = (await callReminder(panel, "get", target)).reminder;
+      expect(current.recurring).toBe(repeat);
+      expect(current.delivery_triggers).toEqual(reminder.delivery_triggers);
+      expect(Date.parse(current.due)).toBe(due.getTime());
+    }
+  } finally { await callReminder(panel, "delete", target); }
+});
+
+test("an open panel keeps receiving changes across live integration reloads", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const title = "Live edits " + Date.now();
+  const { reminder } = await callReminder(panel, "create", {
+    title, due: new Date(Date.now() + 86400000).toISOString(),
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    await expect(panel.getByText(title, { exact: true })).toBeVisible();
+    for (const i of [1, 2]) {
+      await panel.evaluate(async (element) => {
+        const hass = element._hass;
+        const path = "config/config_entries/entry";
+        const entries = await hass.callApi("GET", path);
+        const installed = entries.filter(entry => entry.domain === "reminders");
+        if (installed.length !== 1) throw new Error("Missing test integration");
+        await hass.callApi("POST", path + "/" + installed[0].entry_id + "/reload");
+      });
+      const edited = title + " after reload " + i;
+      await callReminder(panel, "update", { ...target, title: edited });
+      await expect(panel.getByText(edited, { exact: true })).toBeVisible();
+      // A second mutation cannot be satisfied by a refresh queued during setup.
+      await callReminder(panel, "update", { ...target, title });
+      await expect(panel.getByText(title, { exact: true })).toBeVisible();
+    }
+  } finally { await callReminder(panel, "delete", target); }
+});
+
+test("missing notification destinations fail in a delivery test and in history", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const channel = {
+    channels: ["phone", "voice"], notify_targets: ["notify.reminders_missing"],
+    mobile_app_services: ["notify.mobile_app_reminders_missing"], voice_targets: ["assist_satellite.reminders_missing"],
+  };
+  const result = await callReminder(panel, "test_delivery", channel);
+  expect(result.succeeded_channels).toEqual([]);
+  expect(result.failed_channels).toEqual(["phone", "voice"]);
+  expect(result.errors).toHaveLength(3);
+  const { reminder } = await callReminder(panel, "create", {
+    ...channel, title: "Test missing targets " + Date.now(),
+    due: new Date(Date.now() - 60000).toISOString(), delivery_mode: "custom",
+  });
+  const target = { reminder_id: reminder.id };
+  try {
+    const { reminder: saved } = await callReminder(panel, "get", target);
+    expect(saved.status).toBe("failed");
+    const row = saved.occurrence_history.at(-1);
+    expect(row.succeeded_channels).toEqual([]);
+    expect(row.failed_channels).toEqual(["phone", "voice"]);
+    expect(row.delivery_errors).toEqual(result.errors);
+    expect(row.delivered_at).toBeNull();
+  } finally { await callReminder(panel, "delete", target); }
+});
+
+test("one disabled-by-default household sensor follows changes and reloads without content", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1"
+    || process.env.HA_URL !== "http://localhost:8123", "Disposable server only");
+  const panel = await openReminders(page);
+  const registry = () => panel.evaluate(async (element) =>
+    (await element._hass.callWS({ type: "config/entity_registry/list" }))
+      .filter(item => item.platform === "reminders" && item.entity_id.startsWith("sensor.")));
+  const entries = await registry();
+  expect(entries).toHaveLength(1);
+  expect(entries[0].disabled_by).toBe("integration");
+  const id = entries[0].entity_id;
+  const enable = (enabled) => panel.evaluate((element, data) =>
+    element._hass.callWS({ type: "config/entity_registry/update", ...data }),
+    { entity_id: id, disabled_by: enabled ? null : "user" });
+  const reload = () => panel.evaluate(async (element) => {
+    const path = "config/config_entries/entry";
+    const entry = (await element._hass.callApi("GET", path)).find(item => item.domain === "reminders");
+    await element._hass.callApi("POST", path + "/" + entry.entry_id + "/reload");
+  });
+  const sensor = () => panel.evaluate((element, key) =>
+    element._hass.callApi("GET", "states/" + key), id);
+  const created = [];
+  try {
+    await enable(true);
+    await reload();
+    const before = await sensor();
+    expect(typeof before.attributes.attention_count).toBe("number");
+    const title = "Private sensor example " + Date.now();
+    const due = new Date(Date.now() + 300000).toISOString();
+    const add = async (when) => {
+      const { reminder } = await callReminder(panel, "create", {
+        title, due: when, acknowledgement_policy: "required",
+        delivery_mode: "custom", channels: ["persistent_notification"],
+      });
+      created.push({ reminder_id: reminder.id });
+    };
+    await add(due);
+    await add(new Date(Date.now() - 60000).toISOString());
+    for (const refresh of [false, true]) {
+      if (refresh) await reload();
+      const state = await sensor();
+      expect(state.attributes.attention_count).toBe(before.attributes.attention_count + 1);
+      expect(Math.abs(Date.parse(state.state) - Date.parse(due))).toBeLessThan(1000);
+      expect(JSON.stringify(state)).not.toContain(title);
+      for (const item of created) expect(JSON.stringify(state)).not.toContain(item.reminder_id);
+      expect((await registry()).map(item => item.entity_id)).toEqual([id]);
+    }
+    await callReminder(panel, "acknowledge", created[1]);
+    expect((await sensor()).attributes.attention_count).toBe(before.attributes.attention_count);
+  } finally {
+    for (const target of created) await callReminder(panel, "delete", target);
+    await enable(false);
+    await reload();
+  }
+});
+
+test("snoozing a delivered daily alert shows both dates and preserves the next occurrence", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const title = "Two dates " + Date.now();
+  const { reminder } = await callReminder(panel, "create_recurring", {
+    title, frequency: "daily", interval: 1, timezone: "UTC", occurrence_count: 3,
+    first_reminder: new Date(Date.now() + 4000).toISOString().slice(0, 19),
+    allow_manual_completion: true, acknowledgement_policy: "not_required", delivery_mode: "custom", channels: ["persistent_notification"],
+  });
+  const target = { reminder_id: reminder.id };
+  const read = async () => (await callReminder(panel, "get", target)).reminder;
+  try {
+    await expect.poll(async () => (await read()).occurrence_history[0].status, { timeout: 15000 }).toBe("delivered");
+    const regular = await read();
+    const card = panel.locator("article.card", { hasText: title });
+    await card.getByRole("button", { name: "Snooze", exact: true }).click();
+    await panel.locator("dialog").getByRole("button", { name: "10 minutes" }).click();
+    await expect(card).toContainText("Snoozed until");
+    const saved = await read();
+    const retry = saved.occurrence_history[0];
+    expect(retry.status).toBe("scheduled");
+    expect(retry.snoozed).toBe(true);
+    expect(saved.due).toBe(regular.due);
+    expect(saved.current_occurrence_id).toBe(regular.current_occurrence_id);
+    const format = (date) => panel.evaluate((element, value) => element._formatDate(value), date);
+    await expect(card.locator(".when")).toContainText(await format(retry.due));
+    await expect(card).toContainText("Next regular reminder " + await format(regular.due));
+    await expect(card.getByRole("button", { name: "Done now" })).toHaveCount(0);
+    await card.getByRole("button", { name: "Done", exact: true }).click();
+    await expect.poll(async () => (await read()).occurrence_history[0].status).toBe("completed");
+    expect((await read()).current_occurrence_id).toBe(regular.current_occurrence_id);
+    await expect(card).not.toContainText("Snoozed until");
+  } finally { await callReminder(panel, "delete", target); }
 });

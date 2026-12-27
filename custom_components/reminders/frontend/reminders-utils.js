@@ -185,11 +185,18 @@ export function triggerRepeatSummary(reminder) {
   }[reminder?.repeat_policy || "once"];
 }
 
+function isSnoozedTask(reminder, item) {
+  return Boolean(reminder.allow_manual_completion && !reminder.paused && item.snoozed
+    && ["scheduled", "delivering"].includes(item.status)
+    && (item.id !== reminder.current_occurrence_id || reminder.activation_type === "trigger"));
+}
+
 /** Keep only unresolved occurrences with a user action available in this reminder. */
 export function outstandingOccurrences(reminder) {
   if (!reminder) return [];
   return (reminder.occurrence_history || []).filter((item) =>
     item.status === "awaiting_acknowledgement"
+    || isSnoozedTask(reminder, item)
     || (
       item.status === "delivered"
       && (reminder.allow_manual_completion
@@ -219,13 +226,22 @@ export function canSnooze(reminder) {
   return TIMED_SNOOZE_STATUSES.has(reminder.status);
 }
 
+/** Keep the editable series date intact when an older snooze is due first. */
+export function upcomingDue(reminder) {
+  const retry = reminder.next_snooze_due;
+  if (!retry) return reminder.due;
+  if (reminder.status !== "pending" || !reminder.due) return retry;
+  return Date.parse(retry) < Date.parse(reminder.due) ? retry : reminder.due;
+}
+
 /** Group already-delivered actionable reminders apart from not-yet-delivered overdue work. */
 export function upcomingSection(reminder, timeZone, now = Date.now()) {
   if (reminder.status === "waiting_for_context") return "Waiting for conditions";
   if (reminder.status === "awaiting_acknowledgement") return "Awaiting dismissal";
-  if (reminder.status === "delivered") return "Action available";
-  if (reminder.activation_type === "time" && reminder.due) {
-    return upcomingBucket(reminder.due, timeZone, now);
+  if (reminder.status === "delivered" && !reminder.next_snooze_due) return "Action available";
+  const due = upcomingDue(reminder);
+  if (reminder.activation_type === "time" && due) {
+    return upcomingBucket(due, timeZone, now);
   }
   return null;
 }
@@ -297,6 +313,8 @@ export function historyHighlights(occurrence, formatDate) {
 /** Explain the next user-visible step without changing reminder lifecycle state. */
 export function reminderNextStep(reminder, formatDate = (value) => value) {
   if (!reminder) return "";
+  const held = reminder.occurrence_history?.find((item) => item.quiet_hold);
+  if (held) return "Held for quiet hours until " + formatDate(held.next_escalation_at || held.due) + ".";
   if (reminder.native_trigger_failure_roles?.length) {
     const roles = reminder.native_trigger_failure_roles;
     if (roles.includes("conditions")) {
@@ -340,6 +358,7 @@ export function reminderNextStep(reminder, formatDate = (value) => value) {
 export function currentCompletableOccurrence(reminder) {
   if (!reminder || !reminder.allow_manual_completion || reminder.paused
       || reminder.activation_type !== "time" || reminder.status !== "pending") return null;
+  if (reminder.occurrence_history?.some((item) => isSnoozedTask(reminder, item))) return null;
   return (reminder.occurrence_history || []).find(
     (item) => item.id === reminder.current_occurrence_id && item.status === "scheduled"
   ) || null;

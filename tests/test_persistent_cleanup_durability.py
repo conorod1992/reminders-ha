@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-from custom_components.reminders.delivery import DeliveryResult
+import pytest
+from homeassistant.components import persistent_notification as pn
+from homeassistant.core import HomeAssistant
+
+from custom_components.reminders.delivery import (
+    DeliveryDispatcher,
+    DeliveryResult,
+    PersistentNotificationProvider,
+)
 from custom_components.reminders.manager import ReminderManager
 from custom_components.reminders.models import (
     DeliveryPolicy,
@@ -18,6 +27,7 @@ from custom_components.reminders.models import (
 from custom_components.reminders.persistent_cleanup import (
     PERSISTENT_CLEANUP_COORDINATOR_DATA,
     PersistentCleanupCoordinator,
+    async_register_persistent_cleanup,
     persistent_notification_id,
 )
 
@@ -257,3 +267,152 @@ def test_setup_registers_cleanup_before_manager_recovery() -> None:
     assert source.index("async_register_persistent_cleanup(hass)") < source.index(
         "await manager.async_load()"
     )
+
+
+@pytest.mark.parametrize(
+    "required,manual,days,expected",
+    [
+        (False, False, 90, 1),
+        (False, False, 1, 1),
+        (False, True, 90, 8),
+        (True, False, 1, 8),
+    ],
+)
+async def test_real_ha_eight_days_keep_only_passive_latest(
+    tmp_path, monkeypatch, required, manual, days, expected
+):
+    from tests.test_scheduler_reliability import DAY, MIN, START, daily
+
+    now = START
+    monkeypatch.setattr(
+        "custom_components.reminders.manager.dt_util.utcnow", lambda: now
+    )
+    monkeypatch.setattr(
+        "custom_components.reminders.manager.async_track_point_in_utc_time",
+        lambda *a: lambda: None,
+    )
+    hass = HomeAssistant(str(tmp_path))
+    await pn.async_setup(hass, {})
+    coordinator = PersistentCleanupCoordinator(hass)
+    await coordinator.async_load()
+    hass.data[PERSISTENT_CLEANUP_COORDINATOR_DATA] = coordinator
+    unsub = async_register_persistent_cleanup(hass)
+    from custom_components.reminders.storage import ReminderStore
+
+    try:
+        manager = ReminderManager(
+            hass,
+            ReminderStore(hass),
+            DeliveryDispatcher([PersistentNotificationProvider(hass)]),
+        )
+        await manager.async_load()
+        await manager.async_set_user_preferences(
+            "u1", require_acknowledgement=required, history_retention_days=days
+        )
+        created = await manager.async_create_recurring(
+            user_id="u1",
+            title="Test",
+            recurrence=daily(),
+            allow_manual_completion=manual,
+        )
+        for day in range(8):
+            now = START + MIN + day * DAY + timedelta(seconds=day)
+            await manager._async_timer_fired(now)
+            await hass.async_block_till_done()
+        notifications = pn._async_get_or_create_notifications(hass)
+        assert len(notifications) == len(coordinator._tracked) == expected
+        row = (await manager.async_get(created.id)).occurrence_history[-2]
+        assert persistent_notification_id(created.id, row.id) in coordinator._tracked
+        assert len(
+            (await ReminderStore(hass).async_load())["reminders"][created.id][
+                "occurrence_history"
+            ]
+        ) == (2 if expected == 1 and days == 1 else 9)
+        await manager.async_delete(created.id)
+        await hass.async_block_till_done()
+        assert not notifications and not coordinator._tracked
+        await manager.async_unload()
+    finally:
+        unsub()
+        await coordinator.async_stop()
+        await hass.async_stop(force=True)
+
+
+async def test_reconcile_passive_alerts_by_actual_delivery_and_protect_actions():
+    now = datetime.now(UTC)
+    first = Occurrence(
+        "late",
+        now,
+        now,
+        status=OccurrenceStatus.DELIVERED,
+        delivered_at=now,
+        succeeded_channels=("persistent_notification",),
+    )
+    second = first.updated(id="old", delivered_at=now - timedelta(hours=2))
+    ack = first.updated(id="ack", status=OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT)
+    failed = first.updated(
+        id="failed",
+        succeeded_channels=("phone",),
+        failed_channels=("persistent_notification",),
+    )
+    task = _reminder("repeat", first, status=ReminderStatus.PENDING).updated(
+        occurrence_history=(first, second, ack, failed)
+    )
+    hass = _hass()
+    store = CleanupStore()
+    cleanup = PersistentCleanupCoordinator(hass, store)
+    for row in (first, second, ack):
+        await cleanup.async_track(
+            task.id, row.id, persistent_notification_id(task.id, row.id)
+        )
+    restarted = PersistentCleanupCoordinator(hass, store)
+    await restarted.async_load()
+    await restarted.async_reconcile({task.id: task})
+    assert {item.occurrence_id for item in restarted._tracked.values()} == {
+        "late",
+        "ack",
+    }
+
+
+async def test_entry_stop_drains_existing_persistent_cleanup():
+    cleanup = PersistentCleanupCoordinator(_hass(), CleanupStore())
+    closed = asyncio.Event()
+    work = asyncio.create_task(closed.wait())
+    cleanup.track_event(work)
+    unloading = asyncio.create_task(cleanup.async_stop())
+    await asyncio.sleep(0)
+    assert not unloading.done()
+    closed.set()
+    await unloading
+    assert work.done() and not cleanup._events
+
+
+async def test_reconcile_snoozed_series_before_lifecycle_dispatch() -> None:
+    """A saved snooze survives a reload that missed the dismissal event."""
+    now = datetime.now(UTC)
+    row = Occurrence("today", now, now, status=OccurrenceStatus.DELIVERED)
+    tomorrow = now + timedelta(days=1)
+    upcoming = Occurrence("tomorrow", tomorrow, tomorrow)
+    reminder = _reminder("series", upcoming, status=ReminderStatus.PENDING).updated(
+        occurrence_history=(row, upcoming)
+    )
+    store = CleanupStore()
+    hass = _hass()
+    before = PersistentCleanupCoordinator(hass, store)
+    notification_id = persistent_notification_id(reminder.id, row.id)
+    await before.async_track(reminder.id, row.id, notification_id)
+    retry = row.updated(
+        status=OccurrenceStatus.SCHEDULED,
+        due=now + timedelta(minutes=10),
+        snoozed=True,
+        redelivery_count=1,
+    )
+    after = reminder.updated(occurrence_history=(retry, upcoming))
+    await before.async_prepare_transition({reminder.id: reminder}, {after.id: after})
+    restored = PersistentCleanupCoordinator(hass, store)
+    await restored.async_load()
+    await restored.async_reconcile({after.id: after})
+    assert notification_id in {
+        call[2]["notification_id"] for call in hass.services.calls
+    }
+    assert not restored._tracked

@@ -443,3 +443,25 @@ async def test_history_exposes_authorized_external_actions(api):
     assert rows[0]["reminder_id"] == reminder.id
     assert rows[0]["external_actions"] == [{"id": "handled", "label": "Handled"}]
     assert await manager.async_history(user_id="u2") == ([], 0)
+
+
+async def test_open_panel_follows_reloads_and_unsubscribes_from_new_manager(api):
+    from custom_components.reminders.websocket_api import async_bind_panel_subscriptions
+
+    hass, manager = api
+    connection = Connection(user("u1"))
+    websocket_subscribe(hass, connection, {"id": 42, "type": "reminders/subscribe"})
+    for i in range(3):
+        await manager.async_unload()
+        manager = ReminderManager(hass, manager._store, manager._dispatcher)
+        hass.data["reminders"] = manager
+        await manager.async_load()
+        async_bind_panel_subscriptions(hass, manager)
+        manager._notify_changed({"u2"})
+        manager._notify_changed({"u1"})
+        assert connection.events == [(42, {"changed": True})] * (2 * (i + 1))
+    connection.subscriptions[42]()
+    async_bind_panel_subscriptions(hass, manager)
+    manager._notify_changed({"u1"})
+    assert len(connection.events) == 6
+    await manager.async_unload()

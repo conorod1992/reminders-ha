@@ -12,6 +12,7 @@ import {
   recurrenceSummary,
   suggestedStates,
   triggerRepeatSummary,
+  upcomingDue,
   upcomingSection,
   relativeTime,
   reminderNextStep,
@@ -316,15 +317,16 @@ class RemindersManagementPanel extends HTMLElement {
     card.className = "card";
     const when = document.createElement("div");
     when.className = "when";
+    const due = upcomingDue(reminder);
     when.textContent = reminder.activation_type === "trigger"
       ? (reminder.trigger_summary || "Waiting for trigger")
       : reminder.paused ? "Series paused"
         : reminder.status === "waiting_for_context"
           ? `Due ${this._formatDate(reminder.scheduled_due || reminder.due)}`
-          : this._formatDate(reminder.due);
-    if (reminder.activation_type === "time" && reminder.due && !reminder.paused
+          : this._formatDate(due);
+    if (reminder.activation_type === "time" && due && !reminder.paused
         && ["pending", "waiting_for_trigger", "inactive_before_available_from"].includes(reminder.status)) {
-      const relative = document.createElement("span"); relative.className = "relative"; relative.textContent = relativeTime(reminder.due, this._hass.locale?.language); when.append(relative);
+      const relative = document.createElement("span"); relative.className = "relative"; relative.textContent = relativeTime(due, this._hass.locale?.language); when.append(relative);
     }
     const body = document.createElement("div");
     const title = document.createElement("div");
@@ -343,6 +345,12 @@ class RemindersManagementPanel extends HTMLElement {
     const values = reminder.activation_type === "trigger"
       ? [displayStatus, triggerRepeatSummary(reminder), reminder.cooldown_seconds ? `At least ${this._duration(reminder.cooldown_seconds)} between reminders` : null, reminder.complete_when_summary ? `Automatically completes ${reminder.complete_when_summary.toLowerCase()}` : null, reminder.escalation ? `Keeps reminding after ${reminder.escalation.initial_delay_minutes} min until handled` : null, deliverySummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null), acknowledgementSummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null)].filter(Boolean)
       : [recurrenceSummary(reminder, this._hass.locale?.language), reminder.deliver_when_summary ? `After the scheduled time, ${reminder.deliver_when_summary.toLowerCase()}` : null, reminder.complete_when_summary ? `Automatically completes ${reminder.complete_when_summary.toLowerCase()}` : null, reminder.escalation ? `Keeps reminding after ${reminder.escalation.initial_delay_minutes} min until handled` : null, deliverySummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null), acknowledgementSummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null)].filter(Boolean);
+    if (reminder.next_snooze_due) {
+      values.push("Snoozed until " + this._formatDate(reminder.next_snooze_due));
+      if (reminder.status === "pending" && reminder.recurring && reminder.due && due !== reminder.due) {
+        values.push("Next regular reminder " + this._formatDate(reminder.due));
+      }
+    }
     if (reminder.delivery_errors?.length) values.push(`Delivery issues: ${reminder.delivery_errors.join(", ")}`);
     if (reminder.owner_name) values.push(reminder.owner_name);
     if (reminder.managed_externally && reminder.source) values.push(`Managed by ${reminder.source}`);
@@ -359,6 +367,7 @@ class RemindersManagementPanel extends HTMLElement {
     actions.className = "actions";
     const outstanding = outstandingOccurrences(reminder);
     const single = outstanding.length === 1 ? outstanding[0] : null;
+    const retrying = ["scheduled", "delivering"].includes(single?.status);
     const upcomingTask = currentCompletableOccurrence(reminder);
     if (upcomingTask) {
       actions.append(this._action("Done now", () => this._complete(reminder, upcomingTask.id)));
@@ -368,7 +377,7 @@ class RemindersManagementPanel extends HTMLElement {
     if (single && reminder.allow_manual_completion) {
       actions.append(this._action("Done", () => this._complete(reminder, single.id)));
     }
-    if (single && !single.external_action_id) {
+    if (single && !retrying && !single.external_action_id) {
       for (const item of reminder.external_actions || []) {
         actions.append(this._action(item.label, () => this._externalAction(reminder, single.id, item.id)));
       }
@@ -380,7 +389,17 @@ class RemindersManagementPanel extends HTMLElement {
         && !reminder.recurring && !reminder.managed_externally && !reminder.paused) {
       actions.append(this._action("Retry now", () => this._retryFailed(reminder)));
     }
-    if (!reminder.paused) actions.append(this._action("Snooze", () => this._openSnooze(reminder, single?.id)));
+    const current = reminder.occurrence_history?.find((item) => item.id === reminder.current_occurrence_id);
+    const alreadySnoozed = retrying
+      || (!single && reminder.recurring && reminder.next_snooze_due && !current?.snoozed);
+    if (!reminder.paused && !alreadySnoozed && outstanding.length < 2) {
+      actions.append(this._action("Snooze", () => this._openSnooze(reminder, single?.id)));
+    }
+    if (!reminder.paused && current?.snoozed && current.status === "scheduled" && reminder.activation_type === "time") {
+      actions.append(this._action("Restore original time", () => this._runAction("update", {
+        reminder_id: reminder.id, restore_schedule: true,
+      })));
+    }
     if (single?.status === "awaiting_acknowledgement") {
       actions.append(this._action("Dismiss", () => this._acknowledge(reminder, single.id)));
     }
@@ -413,14 +432,17 @@ class RemindersManagementPanel extends HTMLElement {
       when.textContent = this._formatDate(occurrence.scheduled_due || occurrence.due);
       const actions = document.createElement("div");
       actions.className = "actions";
-      actions.append(this._action("Snooze", () => this._openSnooze(reminder, occurrence.id)));
+      const retrying = ["scheduled", "delivering"].includes(occurrence.status);
+      if (!retrying) {
+        actions.append(this._action("Snooze", () => this._openSnooze(reminder, occurrence.id)));
+      }
       if (reminder.allow_manual_completion) {
         actions.append(this._action("Done", () => this._complete(reminder, occurrence.id)));
       }
       if (occurrence.status === "awaiting_acknowledgement") {
         actions.append(this._action("Dismiss", () => this._acknowledge(reminder, occurrence.id)));
       }
-      if (!occurrence.external_action_id) {
+      if (!retrying && !occurrence.external_action_id) {
         for (const item of reminder.external_actions || []) {
           actions.append(this._action(item.label, () => this._externalAction(reminder, occurrence.id, item.id)));
         }
@@ -523,7 +545,7 @@ class RemindersManagementPanel extends HTMLElement {
         <div id="time-activation" class="activation-panel">
           <div class="quick" ${reminder || recurring ? "hidden" : ""}><button type="button" data-quick="10m">10 minutes</button><button type="button" data-quick="30m">30 minutes</button><button type="button" data-quick="1h">1 hour</button><button type="button" data-quick="later">Later today</button><button type="button" data-quick="tomorrow">Tomorrow morning</button></div>
           <div class="fieldrow"><label>Date<input name="date" type="date" required></label><label>Time<input name="time" type="time" required></label></div>
-          ${reminder ? "" : '<label class="repeat-toggle"><span><input name="repeat" type="checkbox"> Repeat this reminder</span></label>'}
+          ${reminder?.paused ? "" : '<label class="repeat-toggle"><span><input name="repeat" type="checkbox"> Repeat this reminder</span></label>'}
           <div id="recurrence" class="hidden">
             <div class="fieldrow"><label>Repeat<select name="frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label><label>Every<input name="interval" type="number" min="1" value="1"></label></div>
             <div id="weekly" class="hidden"><span>Days</span><div class="checkrow weekdays"></div><div class="quick"><button type="button" data-days="weekday">Weekdays</button><button type="button" data-days="weekend">Weekends</button></div></div>
@@ -721,7 +743,25 @@ class RemindersManagementPanel extends HTMLElement {
       for (const input of form.querySelectorAll("[name=weekday]")) input.checked = selected.includes(input.value);
       this._updateBehaviorSummary(form);
     };
-    if (form.elements.repeat) form.elements.repeat.onchange = () => this._syncRecurrence(form, form.elements.repeat.checked);
+    if (form.elements.repeat) form.elements.repeat.onchange = () => {
+      const repeating = form.elements.repeat.checked;
+      if (reminder?.recurring) {
+        // Use the next actual date, never the (possibly years-old) series anchor.
+        if (!repeating) {
+          form._seriesTime = { date: form.elements.date.value, time: form.elements.time.value };
+          const next = reminder.due && Date.parse(reminder.due) > Date.now()
+            ? zonedInputParts(reminder.due, this._hass.config.time_zone) : { date: "", time: "" };
+          form.elements.date.value = next.date;
+          form.elements.time.value = next.time;
+        } else if (form._seriesTime) {
+          form.elements.date.value = form._seriesTime.date;
+          form.elements.time.value = form._seriesTime.time;
+        }
+      }
+      this._syncRecurrence(form, repeating);
+      this._syncTimeRequired(form);
+      this._updateBehaviorSummary(form);
+    };
     form.elements.activation_type.onchange = () => this._syncActivation(form);
     form.elements.trigger_type.onchange = () => this._syncTriggerType(form);
     form.elements.repeat_policy.onchange = () => this._syncTriggerType(form);
@@ -829,8 +869,8 @@ class RemindersManagementPanel extends HTMLElement {
     for (const item of form.querySelectorAll(".trigger-advanced")) item.classList.toggle("hidden", !triggered);
     form.querySelector(".repeat-toggle")?.classList.toggle("hidden", triggered);
     this._syncTimeRequired(form);
-    if (triggered && form.elements.repeat) form.elements.repeat.checked = false;
-    this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true"));
+    // Hide the time controls without discarding the user's repeat choice.
+    this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked ?? form.dataset.recurring === "true"));
     this._syncTriggerType(form);
     for (const item of form.querySelectorAll(".context-option")) item.classList.toggle("hidden", triggered);
   }
@@ -839,7 +879,7 @@ class RemindersManagementPanel extends HTMLElement {
     const original = form._editingReminder;
     const noSchedule = original?.activation_type === "time" && !original.due && !original.recurring;
     const required = form.elements.activation_type.value === "time"
-      && (!noSchedule || Boolean(form.elements.date.value || form.elements.time.value));
+      && (!noSchedule || form.elements.repeat?.checked || Boolean(form.elements.date.value || form.elements.time.value));
     form.elements.date.required = required;
     form.elements.time.required = required;
   }
@@ -875,11 +915,23 @@ class RemindersManagementPanel extends HTMLElement {
     dialog.querySelector(".voice-label").classList.toggle("hidden", !selected.includes("voice"));
   }
 
+  _exactScheduleInstant(form) {
+    if (form._relativeDue) return form._relativeDue;
+    const due = form._editingReminder?.due;
+    if (!due) return null;
+    // The form shows only minutes. A change of schedule type alone must
+    // preserve hidden seconds and the original offset in a repeated hour.
+    const shown = zonedInputParts(due, this._hass.config.time_zone);
+    return shown.date === form.elements.date.value && shown.time === form.elements.time.value ? due : null;
+  }
+
   _recurrenceData(form) {
     const local = localDateTime(form.elements.date.value, form.elements.time.value);
     const anchor = form._editingReminder?.recurrence?.anchor_local;
+    const instant = !anchor && form.elements.timezone.value === this._hass.config.time_zone
+      ? this._exactScheduleInstant(form) : null;
     const data = {
-      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : local,
+      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : instant || local,
       frequency: form.elements.frequency.value,
       interval: Number(form.elements.interval.value),
       timezone: form.elements.timezone.value,
@@ -1053,7 +1105,7 @@ class RemindersManagementPanel extends HTMLElement {
   _updateBehaviorSummary(form) {
     const list = form.querySelector(".behavior-summary ul");
     const triggered = form.elements.activation_type.value === "trigger";
-    const recurring = !triggered && Boolean(form.elements.repeat?.checked || form.dataset.recurring === "true");
+    const recurring = !triggered && Boolean(form.elements.repeat?.checked ?? form.dataset.recurring === "true");
     const original = form._editingReminder;
     const completeTime = form.elements.date.value && form.elements.time.value;
     const rule = recurring && completeTime ? this._recurrenceData(form) : null;
@@ -1069,7 +1121,7 @@ class RemindersManagementPanel extends HTMLElement {
     else if (completeTime) {
       const timezone = recurring ? (form.elements.timezone.value || this._hass.config.time_zone) : this._hass.config.time_zone;
       const language = this._hass.locale?.language;
-      const unchanged = original && original.activation_type !== "trigger" && (recurring
+      const unchanged = original && Boolean(original.recurring) === recurring && original.activation_type !== "trigger" && (recurring
         ? !changed
         : !form._relativeDue && form.elements.date.value === form._initialTimes?.date
           && form.elements.time.value === form._initialTimes?.time);
@@ -1078,7 +1130,7 @@ class RemindersManagementPanel extends HTMLElement {
       else if (unchanged && original.status === "waiting_for_context") lines.push("keep the current occurrence while checking its delivery rules");
       else if (unchanged && (!original.due || original.status !== "pending")) lines.push("keep the current status without scheduling another delivery");
       else {
-        const instant = unchanged ? original.due : form._relativeDue;
+        const instant = unchanged ? original.due : this._exactScheduleInstant(form);
         const next = instant
           ? scheduledInstantSummary(instant, timezone, language)
           : scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, language);
@@ -1119,7 +1171,7 @@ class RemindersManagementPanel extends HTMLElement {
     save.disabled = true;
     try {
     const triggered = form.elements.activation_type.value === "trigger";
-    const recurring = !triggered && (reminder?.recurring || form.elements.repeat?.checked);
+    const recurring = !triggered && Boolean(form.elements.repeat?.checked ?? reminder?.recurring);
     const data = {
       title: form.elements.title.value,
       message: form.elements.message.value || null,
@@ -1168,6 +1220,7 @@ class RemindersManagementPanel extends HTMLElement {
         if (reminder ? value !== form._initialTimes?.[name] : value) data[name] = value || null;
       }
     } else {
+      if (reminder && recurring !== Boolean(reminder.recurring)) data.repeat_schedule = recurring;
       if (recurring) {
         const recurrenceData = this._recurrenceData(form);
         if (reminder) {
@@ -1175,10 +1228,10 @@ class RemindersManagementPanel extends HTMLElement {
           recurrenceData.occurrence_count = form.elements.occurrence_count.value ? Number(form.elements.occurrence_count.value) : null;
         }
         if (!reminder || this._recurrenceChanged(recurrenceData, reminder.recurrence)) Object.assign(data, recurrenceData);
-      } else if (!reminder || reminder.activation_type === "trigger" || form._relativeDue
+      } else if (!reminder || reminder.recurring || reminder.activation_type === "trigger" || form._relativeDue
           || form.elements.date.value !== form._initialTimes?.date
           || form.elements.time.value !== form._initialTimes?.time) {
-        data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);
+        data.due = this._exactScheduleInstant(form) || localDateTime(form.elements.date.value, form.elements.time.value);
       }
       if (recurring) data.missed_occurrence_policy = form.elements.missed_occurrence_policy.value;
     }
@@ -1210,7 +1263,9 @@ class RemindersManagementPanel extends HTMLElement {
     const dialog = this.shadowRoot.querySelector("#dialog");
     const triggered = reminder.activation_type === "trigger" && !occurrenceId;
     const hint = triggered
-      ? "Matching triggers are ignored until the snooze ends; it will then wait for the next matching change."
+      ? reminder.occurrence_history?.some((item) => item.id === reminder.current_occurrence_id && item.status === "delivered")
+        ? "Choose a time to repeat this notification, or wait for the next trigger."
+        : "Matching triggers are ignored until the snooze ends. The next matching change will activate the reminder."
       : reminder.recurring
         ? "Only this occurrence moves; the series stays anchored."
         : reminder.title;
@@ -1313,7 +1368,7 @@ class RemindersManagementPanel extends HTMLElement {
   async _openPreferences(firstRun) {
     const dialog = this.shadowRoot.querySelector("#dialog");
     let target = this._hass.user.id;
-    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
+    dialog.innerHTML = `<div class="dialog"><h2>${firstRun ? "Set up reminder delivery" : "Reminder preferences"}</h2><p class="hint">Choose how reminders should reach you. Home Assistant notifications are shared across Home Assistant users, so Reminders shows a generic alert there and keeps reminder details inside Reminders. Phone and voice are optional and can include the reminder details.</p><div class="form"><div id="preference-user"></div><div class="checkrow channels"></div><label class="notify-label">Standard phone notifications<span class="hint">Notify entities receive ordinary title and message fields.</span></label><label class="mobile-app-label">Companion App notifications with actions<span class="hint">Registered mobile_app notify services can show Snooze, Done, and Dismiss buttons.</span></label><label class="voice-label">Voice devices<span class="hint">Assist satellites that can announce reminders.</span></label><label><span><input type="checkbox" name="require_acknowledgement"> Keep reminding until dismissed by default</span></label><details><summary>Quiet hours and history</summary><div class="advanced"><label><span><input type="checkbox" name="quiet_enabled"> Enable quiet hours</span></label><label><span><input type="checkbox" name="quiet_hold"> Hold until quiet hours end</span><span class="hint">If any channel is quiet, send the whole reminder later. Leave off to use the fallback channels.</span></label><p class="hint quiet-summary"></p><div class="fieldrow"><label>Start<input type="time" name="quiet_start"></label><label>End<input type="time" name="quiet_end"></label></div><div class="fieldrow"><label>Keep history for days<input type="number" name="retention_days" min="1" max="3650"></label><label>Maximum occurrences<input type="number" name="retention_count" min="10" max="5000"></label></div><label><span><input type="checkbox" name="remove_finished"> Remove finished one-time reminders after the history period</span><span class="hint">Keeps repeating, triggered and externally managed reminders, failed deliveries and any alerts that still need action.</span></label></div></details><div class="quick tests"><button data-test="persistent_notification">Test notification</button><button data-test="phone">Test phone</button><button data-test="voice">Test voice</button><button data-test="all">Test configured delivery</button></div><div class="test-result hint" role="status"></div></div><div class="dialog-actions"><button class="secondary cancel">${firstRun ? "Use defaults" : "Cancel"}</button><button class="save">Save preferences</button></div></div>`;
     if (this._hass.user.is_admin && !firstRun) {
       const label = document.createElement("label"); label.textContent = "Preferences for";
       const select = this._userSelect(target); label.append(select); dialog.querySelector("#preference-user").append(label);
@@ -1381,6 +1436,7 @@ class RemindersManagementPanel extends HTMLElement {
     }
     dialog.querySelector("[name=require_acknowledgement]").checked = prefs.require_acknowledgement;
     dialog.querySelector("[name=quiet_enabled]").checked = prefs.quiet_hours_enabled;
+    dialog.querySelector("[name=quiet_hold]").checked = Boolean(prefs.quiet_hours_hold);
     const describe = (keys) => keys.map((key) => ({
       phone: "phone", voice: "voice", persistent_notification: "Home Assistant alerts",
     })[key] || key).join(", ") || "none";
@@ -1392,6 +1448,7 @@ class RemindersManagementPanel extends HTMLElement {
     dialog.querySelector("[name=quiet_end]").value = prefs.quiet_hours_end;
     dialog.querySelector("[name=retention_days]").value = prefs.history_retention_days;
     dialog.querySelector("[name=retention_count]").value = prefs.history_max_occurrences;
+    dialog.querySelector("[name=remove_finished]").checked = Boolean(prefs.remove_finished_one_time);
   }
 
   _preferencesPayload(dialog, target) {
@@ -1404,10 +1461,12 @@ class RemindersManagementPanel extends HTMLElement {
       require_acknowledgement: dialog.querySelector("[name=require_acknowledgement]").checked,
       configured: true,
       quiet_hours_enabled: dialog.querySelector("[name=quiet_enabled]").checked,
+      quiet_hours_hold: dialog.querySelector("[name=quiet_hold]").checked,
       quiet_hours_start: dialog.querySelector("[name=quiet_start]").value,
       quiet_hours_end: dialog.querySelector("[name=quiet_end]").value,
       history_retention_days: Number(dialog.querySelector("[name=retention_days]").value),
       history_max_occurrences: Number(dialog.querySelector("[name=retention_count]").value),
+      remove_finished_one_time: dialog.querySelector("[name=remove_finished]").checked,
     };
   }
 
@@ -1425,10 +1484,15 @@ class RemindersManagementPanel extends HTMLElement {
       const payload = useDefaults
         ? { user_id: target, ...original.default_delivery_policy, configured: true }
         : this._preferencesPayload(dialog, target);
-      if (!useDefaults && original && (
-        payload.history_retention_days < original.history_retention_days
-        || payload.history_max_occurrences < original.history_max_occurrences
-      ) && !globalThis.confirm("Reducing history limits can permanently remove older occurrences when you save. Continue?")) return false;
+      if (!useDefaults && original) {
+        const shorter = payload.history_retention_days < original.history_retention_days;
+        const removeFinished = payload.remove_finished_one_time && (!original.remove_finished_one_time || shorter);
+        const reduceHistory = shorter || payload.history_max_occurrences < original.history_max_occurrences;
+        const warning = removeFinished
+          ? "Saving can permanently remove finished one-time reminders and older history now and in the future. Continue?"
+          : "Reducing history limits can permanently remove older occurrences when you save. Continue?";
+        if ((removeFinished || reduceHistory) && !globalThis.confirm(warning)) return false;
+      }
       const result = await this._call("set_preferences", payload);
       if (!current()) return false;
       if (target === this._hass.user.id) this._preferences = result.preferences;
@@ -1470,6 +1534,7 @@ class RemindersManagementPanel extends HTMLElement {
       resultHost.textContent = [
         succeeded.length ? `Succeeded: ${succeeded.join(", ")}` : "",
         failed.length ? `Failed: ${failed.join(", ")}` : "",
+        ...(result.errors || []).slice(0, 5),
         !succeeded.length && !failed.length ? "No delivery channels were attempted." : "",
       ].filter(Boolean).join(" · ");
     } catch (error) {

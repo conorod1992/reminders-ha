@@ -369,6 +369,16 @@ update:
     reminder_id: *reminder_id
     title: *title
     message: *message
+    repeat_schedule:
+      name: Repeat this reminder
+      description: To start repeating, provide the frequency and first reminder. To stop, turn this off and provide a new due time.
+      selector:
+        boolean:
+    restore_schedule:
+      name: Restore original time
+      description: Undo a snooze on the current scheduled reminder.
+      selector:
+        boolean:
     due:
       name: New due time
       description: One-time reminders only.
@@ -470,6 +480,11 @@ snooze:
   description: Moves the active occurrence to a later time, or rearms a triggered reminder for its next trigger.
   fields:
     reminder_id: *reminder_id
+    occurrence_id:
+      name: Occurrence ID
+      description: Select a delivered notification when several are outstanding.
+      selector:
+        text:
     due:
       name: New due time
       description: Exact snooze time. Do not also provide Duration or Wait for next trigger.
@@ -526,7 +541,7 @@ external_action:
 
 set_user_preferences:
   name: Set reminder preferences
-  description: Sets one user's live delivery, acknowledgement, history, and quiet-hours defaults.
+  description: Updates only the preferences you supply. Send an empty list to clear destinations.
   fields:
     user_id: *user
     channels: *channels
@@ -536,32 +551,31 @@ set_user_preferences:
     require_acknowledgement:
       name: Keep reminding until dismissed by default
       description: Applied at each occurrence's delivery time when its policy is Use my default.
-      default: false
       selector:
         boolean:
     quiet_hours_enabled:
       name: Enable quiet hours
       description: Suppresses configured channels during the local wall-clock window.
-      default: false
+      selector:
+        boolean:
+    quiet_hours_hold:
+      name: Hold delivery until quiet hours end
+      description: When a channel is quiet, delay the whole notification until the window ends. This also delays follow-ups.
       selector:
         boolean:
     quiet_hours_start:
       name: Quiet hours start
       description: Local wall-clock start; overnight windows are supported.
-      default: "23:00:00"
       selector:
         time:
     quiet_hours_end:
       name: Quiet hours end
       description: Local wall-clock end.
-      default: "07:00:00"
       selector:
         time:
     quiet_hours_channels:
       name: Suppressed channels
       description: Channels to suppress during quiet hours. Voice is the recommended default.
-      default:
-        - voice
       selector:
         select:
           multiple: true
@@ -572,8 +586,6 @@ set_user_preferences:
     quiet_hours_fallback_channels:
       name: Fallback channels
       description: Channels added when a selected channel is suppressed; persistent notification is the safe default.
-      default:
-        - persistent_notification
       selector:
         select:
           multiple: true
@@ -581,10 +593,14 @@ set_user_preferences:
             - persistent_notification
             - phone
             - voice
+    remove_finished_one_time:
+      name: Remove finished one-time reminders
+      description: Permanently remove finished one-time reminders after the history period. Enabling this can remove older reminders immediately.
+      selector:
+        boolean:
     history_retention_days:
       name: History retention days
-      description: Completed occurrence history older than this is removed; awaiting acknowledgement is protected.
-      default: 90
+      description: Whole days to keep resolved history. Lowering the limit can immediately remove old history and eligible finished reminders.
       selector:
         number:
           min: 1
@@ -592,8 +608,7 @@ set_user_preferences:
           mode: box
     history_max_occurrences:
       name: Maximum retained occurrences
-      description: Per-reminder count cap in addition to the age limit.
-      default: 250
+      description: Whole number of occurrences to keep per reminder. Unresolved actions are protected.
       selector:
         number:
           min: 10

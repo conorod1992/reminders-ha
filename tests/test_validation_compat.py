@@ -110,13 +110,13 @@ async def test_conversation_translates_native_validator_errors_before_dispatch()
 
 
 def test_matrix_follows_dependency_target_and_deduplicates_baseline():
-    assert versions("homeassistant==2026.10.4\npytest==9.2.0\n") == [
-        "2026.7.0",
-        "2026.9.4",
-        "2026.10.4",
+    legacy = ["2026.7.0", "2026.9.4", "2026.10.4", "2026.11.3"]
+    assert versions("homeassistant==2026.12.3\npytest==9.2.0\n") == [
+        *legacy,
+        "2026.12.3",
     ]
-    assert versions("homeassistant==2026.11.1\n")[-1] == "2026.11.1"
-    assert versions("homeassistant==2026.9.4\n") == ["2026.7.0", "2026.9.4"]
+    assert versions("homeassistant==2027.1.0\n")[-1] == "2027.1.0"
+    assert versions("homeassistant==2026.9.4\n") == legacy
 
 
 @pytest.mark.parametrize(

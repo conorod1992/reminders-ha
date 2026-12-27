@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from typing import Any, Self
 
 from .recurrence import RecurrenceRule
 from .triggers.models import TriggerDefinition
+
+COMPLETION_WINDOW = timedelta(hours=1)
 
 
 class ActivationType(StrEnum):
@@ -184,6 +186,18 @@ class DeliveryPolicy:
         )
 
 
+def parse_history_limit(value: Any) -> int:
+    """Require whole numbers before applying a potentially destructive limit."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise ValueError("History limits must be integers")
+    try:
+        return int(value)
+    except ValueError as err:
+        raise ValueError("History limits must be integers") from err
+
+
 @dataclass(frozen=True, slots=True)
 class UserPreferences:
     """Live defaults for one Home Assistant user."""
@@ -195,7 +209,9 @@ class UserPreferences:
     configured: bool = False
     history_retention_days: int = 90
     history_max_occurrences: int = 250
+    remove_finished_one_time: bool = False
     quiet_hours_enabled: bool = False
+    quiet_hours_hold: bool = False
     quiet_hours_start: time = time(23, 0)
     quiet_hours_end: time = time(7, 0)
     quiet_hours_channels: tuple[str, ...] = ("voice",)
@@ -209,7 +225,9 @@ class UserPreferences:
             "configured": self.configured,
             "history_retention_days": self.history_retention_days,
             "history_max_occurrences": self.history_max_occurrences,
+            "remove_finished_one_time": self.remove_finished_one_time,
             "quiet_hours_enabled": self.quiet_hours_enabled,
+            "quiet_hours_hold": self.quiet_hours_hold,
             "quiet_hours_start": self.quiet_hours_start.isoformat(timespec="minutes"),
             "quiet_hours_end": self.quiet_hours_end.isoformat(timespec="minutes"),
             "quiet_hours_channels": list(self.quiet_hours_channels),
@@ -220,13 +238,19 @@ class UserPreferences:
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Deserialize preferences with conservative legacy defaults."""
         policy = data.get("default_delivery_policy", {})
-        return cls(
+        preferences = cls(
             default_delivery_policy=DeliveryPolicy.from_dict(policy),
             require_acknowledgement=bool(data.get("require_acknowledgement", False)),
             configured=bool(data.get("configured", bool(data))),
-            history_retention_days=int(data.get("history_retention_days", 90)),
-            history_max_occurrences=int(data.get("history_max_occurrences", 250)),
+            history_retention_days=parse_history_limit(
+                data.get("history_retention_days", 90)
+            ),
+            history_max_occurrences=parse_history_limit(
+                data.get("history_max_occurrences", 250)
+            ),
+            remove_finished_one_time=data.get("remove_finished_one_time") is True,
             quiet_hours_enabled=bool(data.get("quiet_hours_enabled", False)),
+            quiet_hours_hold=data.get("quiet_hours_hold") is True,
             quiet_hours_start=_parse_time(data.get("quiet_hours_start", "23:00")),
             quiet_hours_end=_parse_time(data.get("quiet_hours_end", "07:00")),
             quiet_hours_channels=tuple(
@@ -239,6 +263,24 @@ class UserPreferences:
                 )
             ),
         )
+
+        preferences.validate_limits()
+        return preferences
+
+    def validate_limits(self) -> None:
+        """Check values used for automatic deletion and scheduled releases."""
+        if (
+            self.quiet_hours_enabled
+            and self.quiet_hours_hold
+            and self.quiet_hours_start == self.quiet_hours_end
+        ):
+            raise ValueError(
+                "Holding delivery needs a quiet-hours end time different from its start"
+            )
+        if not 1 <= self.history_retention_days <= 3650:
+            raise ValueError("History retention must be between 1 and 3650 days")
+        if not 10 <= self.history_max_occurrences <= 5000:
+            raise ValueError("History limit must be between 10 and 5000")
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,10 +321,15 @@ class Occurrence:
     escalation_history: tuple[EscalationAttempt, ...] = ()
     redelivery_count: int = 0
     retry_delivery: bool = False
+    quiet_hold: bool = False
     claimed_at: datetime | None = None
 
     def updated(self, **changes: Any) -> Self:
         """Return an updated immutable occurrence."""
+        if self.quiet_hold and (
+            "status" in changes or "due" in changes or "next_escalation_at" in changes
+        ):
+            changes.setdefault("quiet_hold", False)
         if self.retry_delivery and "status" in changes:
             changes.setdefault("retry_delivery", False)
         if (
@@ -363,6 +410,7 @@ class Occurrence:
             "escalation_attempt_count": self.escalation_attempt_count,
             "escalation_history": [item.to_dict() for item in self.escalation_history],
             "redelivery_count": self.redelivery_count,
+            **({"quiet_hold": True} if self.quiet_hold else {}),
             **({"retry_delivery": True} if self.retry_delivery else {}),
             **(
                 {"claimed_at": _format_datetime(self.claimed_at)}
@@ -460,6 +508,7 @@ class Occurrence:
                 for item in data.get("escalation_history", [])
             ),
             redelivery_count=int(data.get("redelivery_count", 0)),
+            quiet_hold=data.get("quiet_hold") is True,
             retry_delivery=data.get("retry_delivery") is True,
             claimed_at=_optional_datetime(data.get("claimed_at")),
         )
@@ -584,9 +633,83 @@ class Reminder:
         )
 
     @property
-    def completion_armed(self) -> bool:
+    def pending_snoozes(self) -> tuple[Occurrence, ...]:
+        """Return timed snoozes that can still be sent, including older alerts."""
+        if self.paused:
+            return ()
+        return tuple(
+            item
+            for item in self.occurrence_history
+            if item.snoozed
+            and item.status is OccurrenceStatus.SCHEDULED
+            and (
+                self.activation_type is not ActivationType.TRIGGER
+                or self.expires_at is None
+                or item.due < self.expires_at
+                or item.retry_delivery
+            )
+        )
+
+    def next_list_due(self, after: datetime | None = None) -> datetime | None:
+        """Order actual alerts without replacing the editable series date."""
+        dates = [item.due for item in self.pending_snoozes]
+        # A finished series can still have an older snooze in flight. Its
+        # retained final delivery time is history, not another scheduled send.
+        if self.due is not None and (
+            not dates
+            or self.status
+            in {
+                ReminderStatus.PENDING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+                ReminderStatus.WAITING_FOR_TRIGGER,
+            }
+        ):
+            dates.append(self.due)
+        return min(
+            (date for date in dates if after is None or date >= after), default=None
+        )
+
+    @property
+    def latest_passive_delivery(self) -> Occurrence | None:
+        """Use actual send order. A historical snooze can arrive days later."""
+        if self.recurrence is None or self.paused:
+            return None
+        latest = max(
+            (item for item in reversed(self.occurrence_history) if item.delivered_at),
+            key=lambda item: item.delivered_at or item.due,
+            default=None,
+        )
+        # Never fall back to another date after resolving the latest delivery.
+        if latest is not None and latest.status is OccurrenceStatus.DELIVERED:
+            return latest
+        return None
+
+    @property
+    def completion_deadline(self) -> datetime | None:
+        """When a finished series can release its last completion listener."""
+        if (
+            self.recurrence is None
+            or not (self.complete_when or self.completion_triggers)
+            or self.status
+            in {
+                ReminderStatus.PENDING,
+                ReminderStatus.DELIVERING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+                ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
+            }
+        ):
+            return None
+        latest = self.latest_passive_delivery
+        if latest is None or latest.delivered_at is None:
+            return None
+        try:
+            return latest.delivered_at + COMPLETION_WINDOW
+        except OverflowError:
+            return None
+
+    def completion_armed(self, now: datetime) -> bool:
         """A snoozed notification is still actionable after its parent moves on."""
-        return self.status in {
+        if self.status in {
             ReminderStatus.PENDING,
             ReminderStatus.WAITING_FOR_CONTEXT,
             ReminderStatus.DELIVERING,
@@ -600,7 +723,10 @@ class Reminder:
                 in {OccurrenceStatus.SCHEDULED, OccurrenceStatus.DELIVERING}
             )
             for item in self.occurrence_history
-        )
+        ):
+            return True
+        deadline = self.completion_deadline
+        return deadline is not None and now < deadline
 
     @property
     def activation_armed(self) -> bool:
@@ -619,6 +745,7 @@ class Reminder:
                 ReminderStatus.CANCELLED,
                 ReminderStatus.DELIVERED,
                 ReminderStatus.ACKNOWLEDGED,
+                ReminderStatus.AWAITING_ACKNOWLEDGEMENT,
                 ReminderStatus.FAILED,
                 ReminderStatus.DELIVERING,
                 ReminderStatus.WAITING_FOR_CONTEXT,

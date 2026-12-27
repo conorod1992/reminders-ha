@@ -16,9 +16,11 @@ from .const import (
     CHANNEL_VOICE,
     MOBILE_ACTION_PREFIX,
 )
+from .mobile_cleanup import MobileReceipt
 from .models import DeliveryPolicy, OccurrenceStatus, Reminder
 from .persistent_cleanup import (
     async_abandon_failed_persistent_create,
+    async_track_mobile_delivery,
     async_track_persistent_notification,
     persistent_notification_id,
 )
@@ -28,6 +30,49 @@ _LOGGER = logging.getLogger(__name__)
 PERSISTENT_NOTIFICATION_TITLE = "Reminder due"
 PERSISTENT_NOTIFICATION_MESSAGE = "Open Reminders to view the reminder details."
 DELIVERY_TIMEOUT_SECONDS = 30.0
+# Announce blocks through speech playback, including TTS preparation.
+VOICE_TIMEOUT_SECONDS = 180.0
+_MAX_TARGET_CALLS = 4
+# AssistSatelliteEntityFeature.ANNOUNCE, without importing optional voice dependencies.
+_ANNOUNCE_FEATURE = 1
+
+
+def _entity_issue(
+    hass: HomeAssistant, target: str, *, voice: bool = False
+) -> str | None:
+    """HA entity services may return success after skipping a missing target."""
+    states = getattr(hass, "states", None)
+    if states is None:
+        return None
+    state = states.get(target)
+    if state is None:
+        return f"{target}: missing"
+    if state.state == "unavailable" or state.attributes.get("restored"):
+        return f"{target}: unavailable"
+    # Notify entities can be 'unknown' until their first successful message.
+    if (
+        voice
+        and not int(state.attributes.get("supported_features", 0)) & _ANNOUNCE_FEATURE
+    ):
+        return f"{target}: announcements unsupported"
+    return None
+
+
+class DestinationError(RuntimeError):
+    """No destination accepted the request. Keep only safe per-target reasons."""
+
+    def __init__(self, errors: tuple[str, ...]) -> None:
+        self.errors = errors
+        super().__init__("; ".join(errors))
+
+
+def _summarize_targets(outcomes: list[str | None]) -> PartialDeliveryOutcome | None:
+    errors = tuple(error for error in outcomes if error is not None)
+    if not errors:
+        return None
+    if len(errors) == len(outcomes):
+        raise DestinationError(errors)
+    return PartialDeliveryOutcome(errors)
 
 
 class DeliveryProvider(Protocol):
@@ -49,7 +94,12 @@ async def _async_service_call(
     **kwargs: Any,
 ) -> None:
     """Call one delivery service without allowing it to stall indefinitely."""
-    async with asyncio.timeout(DELIVERY_TIMEOUT_SECONDS):
+    timeout = (
+        VOICE_TIMEOUT_SECONDS
+        if domain == "assist_satellite"
+        else DELIVERY_TIMEOUT_SECONDS
+    )
+    async with asyncio.timeout(timeout):
         await hass.services.async_call(domain, service, data, **kwargs)
 
 
@@ -166,11 +216,13 @@ class NotifyProvider:
         }
         # A stalled phone destination must not block unrelated recipients.
         # Cap active service calls and preserve configured order in diagnostics.
-        limiter = asyncio.Semaphore(4)
+        limiter = asyncio.Semaphore(_MAX_TARGET_CALLS)
 
         async def send_regular(target: str) -> str | None:
             async with limiter:
                 try:
+                    if issue := _entity_issue(self._hass, target):
+                        return issue
                     await _async_service_call(
                         self._hass,
                         "notify",
@@ -188,8 +240,18 @@ class NotifyProvider:
             _domain, service = action_name.split(".", 1)
             actionable_data = dict(ordinary_data)
             occurrence_id = _delivery_occurrence_id(reminder)
+            occurrence = next(
+                (o for o in reminder.occurrence_history if o.id == occurrence_id), None
+            )
+            receipt = MobileReceipt(
+                reminder.id,
+                occurrence_id or "current",
+                occurrence.redelivery_count if occurrence else 0,
+                reminder.user_id,
+                service,
+            )
             actionable_data["data"] = {
-                "tag": f"reminders_{reminder.id}_{occurrence_id or 'current'}",
+                "tag": receipt.tag,
                 "url": f"/reminders?reminder_id={reminder.id}",
                 "clickAction": f"/reminders?reminder_id={reminder.id}",
             }
@@ -199,6 +261,9 @@ class NotifyProvider:
                 )
             async with limiter:
                 try:
+                    exists = getattr(self._hass.services, "has_service", None)
+                    if exists is not None and not exists("notify", service):
+                        return f"{action_name}: missing"
                     await _async_service_call(
                         self._hass,
                         "notify",
@@ -224,21 +289,19 @@ class NotifyProvider:
                         )
                 except Exception as err:
                     return f"{action_name}: {type(err).__name__}"
+                else:
+                    if occurrence is not None:
+                        await async_track_mobile_delivery(self._hass, receipt)
             return None
 
         outcomes = await asyncio.gather(
-            *(send_regular(target) for target in policy.notify_targets),
-            *(send_mobile(target) for target in policy.mobile_app_services),
+            *(send_regular(target) for target in dict.fromkeys(policy.notify_targets)),
+            *(
+                send_mobile(target)
+                for target in dict.fromkeys(policy.mobile_app_services)
+            ),
         )
-        errors = [error for error in outcomes if error is not None]
-        succeeded = len(outcomes) - len(errors)
-        if errors:
-            if succeeded:
-                # Preserve actionable success for a phone which did receive the
-                # reminder while retaining failure details for other targets.
-                return PartialDeliveryOutcome(tuple(errors))
-            raise RuntimeError(f"Phone delivery failed: {'; '.join(errors)}")
-        return None
+        return _summarize_targets(outcomes)
 
 
 class VoiceProvider:
@@ -249,23 +312,42 @@ class VoiceProvider:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
 
-    async def async_deliver(self, reminder: Reminder, policy: DeliveryPolicy) -> None:
+    async def async_deliver(
+        self, reminder: Reminder, policy: DeliveryPolicy
+    ) -> PartialDeliveryOutcome | None:
         if not policy.voice_targets:
             raise ValueError(
                 "Voice delivery has no configured Assist satellite targets"
             )
-        await _async_service_call(
-            self._hass,
-            "assist_satellite",
-            "announce",
-            {
-                "message": f"{reminder.title}. {reminder.message}"
-                if reminder.message and reminder.message != reminder.title
-                else reminder.title
-            },
-            target={"entity_id": list(policy.voice_targets)},
-            blocking=True,
-            context=Context(user_id=reminder.user_id),
+        limiter = asyncio.Semaphore(_MAX_TARGET_CALLS)
+        message = (
+            f"{reminder.title}. {reminder.message}"
+            if reminder.message and reminder.message != reminder.title
+            else reminder.title
+        )
+
+        async def announce(target: str) -> str | None:
+            async with limiter:
+                try:
+                    if issue := _entity_issue(self._hass, target, voice=True):
+                        return issue
+                    await _async_service_call(
+                        self._hass,
+                        "assist_satellite",
+                        "announce",
+                        {"message": message},
+                        target={"entity_id": [target]},
+                        blocking=True,
+                        context=Context(user_id=reminder.user_id),
+                    )
+                except Exception as err:
+                    return f"{target}: {type(err).__name__}"
+                return None
+
+        return _summarize_targets(
+            await asyncio.gather(
+                *(announce(t) for t in dict.fromkeys(policy.voice_targets))
+            )
         )
 
 
@@ -304,23 +386,31 @@ class DeliveryDispatcher:
             if provider is None:
                 return channel, False, (f"{channel}: provider unavailable",)
             try:
-                destination_count = (
-                    len(policy.notify_targets) + len(policy.mobile_app_services)
-                    if channel == CHANNEL_PHONE
-                    else 1
-                )
-                async with asyncio.timeout(
-                    min(180.0, DELIVERY_TIMEOUT_SECONDS * max(1, destination_count * 2))
-                    if channel == CHANNEL_PHONE
-                    else DELIVERY_TIMEOUT_SECONDS
-                ):
+                timeout = DELIVERY_TIMEOUT_SECONDS
+                if channel == CHANNEL_PHONE:
+                    count = len(policy.notify_targets) + len(policy.mobile_app_services)
+                    timeout = min(180.0, timeout * max(1, count * 2))
+                elif channel == CHANNEL_VOICE:
+                    waves = max(
+                        1,
+                        (len(policy.voice_targets) + _MAX_TARGET_CALLS - 1)
+                        // _MAX_TARGET_CALLS,
+                    )
+                    timeout = VOICE_TIMEOUT_SECONDS * waves + 1
+                async with asyncio.timeout(timeout):
                     outcome = await provider.async_deliver(reminder, policy)
+            except DestinationError as err:
+                return (
+                    channel,
+                    False,
+                    tuple(f"{channel}: {issue}" for issue in err.errors),
+                )
             except Exception as err:
                 _LOGGER.warning(
                     "Reminder %s delivery through %s failed: %s",
                     reminder.id,
                     channel,
-                    err,
+                    type(err).__name__,
                 )
                 return channel, False, (f"{channel}: {type(err).__name__}",)
             if isinstance(outcome, PartialDeliveryOutcome):

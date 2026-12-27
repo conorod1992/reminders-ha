@@ -17,6 +17,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .authorization import async_resolve_list_user
 from .const import DOMAIN
+from .history import attention_reason as _attention_reason
 from .models import ActivationType, OccurrenceStatus, Reminder, ReminderStatus
 from .native_websocket import NATIVE_WEBSOCKET_HANDLERS
 from .services import _parse_datetime
@@ -51,35 +52,26 @@ from .websocket_api import (
 COMMAND_PREFIX = f"{DOMAIN}/"
 
 
-def _attention_reason(reminder: Reminder) -> str | None:
-    """Return why a reminder currently needs user attention, if it does."""
-    if reminder.status is ReminderStatus.FAILED:
-        return "delivery_failed"
-    if reminder.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT or any(
-        item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
-        for item in reminder.occurrence_history
-    ):
-        return "awaiting_acknowledgement"
-    if (reminder.allow_manual_completion or reminder.external_actions) and (
-        reminder.status is ReminderStatus.DELIVERED
-        or any(
-            item.status is OccurrenceStatus.DELIVERED
-            for item in reminder.occurrence_history
-        )
-    ):
-        return "action_available"
-    if reminder.last_occurrence_status is ReminderStatus.FAILED:
-        return "recent_delivery_failed"
-    return None
-
-
 def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, Any]:
     """Serialize a list row without embedding unrelated retained history."""
-    result = reminder.to_dict()
+    result = reminder.updated(occurrence_history=()).to_dict()
+    pending = reminder.pending_snoozes
+    if pending:
+        result["next_snooze_due"] = min(item.due for item in pending).isoformat()
+    snoozed_ids = (
+        {row.id for row in pending} if reminder.allow_manual_completion else set()
+    )
     result["occurrence_history"] = [
         item.to_dict()
         for item in reminder.occurrence_history
         if item.status is OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT
+        or item.quiet_hold
+        or item.id in snoozed_ids
+        or (
+            reminder.allow_manual_completion
+            and item.snoozed
+            and item.status is OccurrenceStatus.DELIVERING
+        )
         or (
             item.status is OccurrenceStatus.WAITING_FOR_CONTEXT
             and item.id == reminder.current_occurrence_id
@@ -87,12 +79,19 @@ def _serialize_summary(reminder: Reminder, names: dict[str, str]) -> dict[str, A
         )
         or (
             item.status is OccurrenceStatus.DELIVERED
-            and (reminder.allow_manual_completion or reminder.external_actions)
+            and (
+                reminder.allow_manual_completion
+                or reminder.external_actions
+                or (
+                    reminder.activation_type is ActivationType.TRIGGER
+                    and reminder.current_occurrence_id == item.id
+                )
+            )
         )
         or (
             item.status is OccurrenceStatus.SCHEDULED
             and item.id == reminder.current_occurrence_id
-            and reminder.allow_manual_completion
+            and (reminder.allow_manual_completion or item.snoozed)
             and reminder.activation_type is ActivationType.TIME
             and reminder.status is ReminderStatus.PENDING
             and not reminder.paused
@@ -118,6 +117,7 @@ async def _filtered_page(
     limit: int,
     offset: int,
     predicate: Callable[[Reminder], bool],
+    include_pending_snoozes: bool = False,
     recurring: bool | None = None,
     activation_type: ActivationType | None = None,
     statuses: set[ReminderStatus] | None = None,
@@ -139,6 +139,10 @@ async def _filtered_page(
         limit=limit,
         offset=offset,
         predicate=predicate,
+        include_pending_snoozes=include_pending_snoozes,
+        project_due=(lambda item: item.next_list_due(due_after))
+        if include_pending_snoozes
+        else None,
     )
 
 
@@ -228,6 +232,7 @@ async def _upcoming_page(
         limit=limit,
         offset=offset,
         activation_type=ActivationType.TIME,
+        include_pending_snoozes=True,
         statuses={
             ReminderStatus.PENDING,
             ReminderStatus.WAITING_FOR_CONTEXT,
@@ -236,6 +241,7 @@ async def _upcoming_page(
         },
         predicate=lambda item: (
             item.status is not ReminderStatus.DELIVERED
+            or bool(item.pending_snoozes)
             or item.allow_manual_completion
             or bool(item.external_actions)
         ),

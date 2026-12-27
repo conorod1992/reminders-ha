@@ -56,6 +56,7 @@ from .models import (
     Reminder,
     TriggerRepeatPolicy,
     WhileAwaitingAcknowledgement,
+    parse_history_limit,
 )
 from .recurrence import (
     MAX_RECURRENCE_INTERVAL,
@@ -203,6 +204,8 @@ UPDATE_FIELDS: dict[Any, Any] = {
     vol.Optional("due"): vol.Any(datetime, cv.string),
     vol.Optional("user_id"): cv.string,
     vol.Optional("delivery_mode"): vol.In(("default", "custom")),
+    vol.Optional("repeat_schedule"): cv.boolean,
+    vol.Optional("restore_schedule"): cv.boolean,
     vol.Optional("first_reminder"): vol.Any(datetime, cv.string),
     vol.Optional("frequency"): vol.In(tuple(RecurrenceFrequency)),
     vol.Optional("interval"): vol.All(vol.Coerce(int), vol.Range(min=1)),
@@ -265,6 +268,7 @@ SNOOZE_SCHEMA = vol.All(
     Schema(
         {
             vol.Required("reminder_id"): cv.string,
+            vol.Optional("occurrence_id"): cv.string,
             vol.Optional("due"): vol.Any(datetime, cv.string),
             vol.Optional("duration"): cv.time_period,
             vol.Optional("wait_for_next_trigger"): cv.boolean,
@@ -272,37 +276,46 @@ SNOOZE_SCHEMA = vol.All(
     ),
     cv.has_at_least_one_key("due", "duration", "wait_for_next_trigger"),
 )
-PREFERENCES_SCHEMA = Schema(
-    {
-        vol.Optional("user_id"): cv.string,
-        vol.Required("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("mobile_app_services", default=[]): vol.All(
-            cv.ensure_list, [cv.string]
-        ),
-        vol.Optional("voice_targets", default=[]): vol.All(
-            cv.ensure_list, [cv.entity_id]
-        ),
-        vol.Optional("require_acknowledgement"): cv.boolean,
-        vol.Optional("history_retention_days"): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=3650)
-        ),
-        vol.Optional("history_max_occurrences"): vol.All(
-            vol.Coerce(int), vol.Range(min=10, max=5000)
-        ),
-        vol.Optional("quiet_hours_enabled"): cv.boolean,
-        vol.Optional("quiet_hours_start"): cv.time,
-        vol.Optional("quiet_hours_end"): cv.time,
-        vol.Optional("quiet_hours_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-        vol.Optional("quiet_hours_fallback_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-    }
-)
+
+
+def _history_limit(value: Any) -> int:
+    """Reject lossy conversions before a retention change can reach storage."""
+    try:
+        return parse_history_limit(value)
+    except ValueError as err:
+        raise vol.Invalid(str(err)) from err
+
+
+PREFERENCE_FIELDS = {
+    vol.Optional("user_id"): cv.string,
+    vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
+    vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+    vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
+    vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+    vol.Optional("require_acknowledgement"): cv.boolean,
+    vol.Optional("history_retention_days"): vol.All(
+        _history_limit, vol.Range(min=1, max=3650)
+    ),
+    vol.Optional("history_max_occurrences"): vol.All(
+        _history_limit, vol.Range(min=10, max=5000)
+    ),
+    # HA's generic boolean treats every nonzero number as true. Deletion
+    # requires an explicit switch, including the usual HA on/off strings.
+    vol.Optional("remove_finished_one_time"): vol.All(
+        vol.Any(str, bool, 0, 1), cv.boolean
+    ),
+    vol.Optional("quiet_hours_enabled"): cv.boolean,
+    vol.Optional("quiet_hours_hold"): cv.boolean,
+    vol.Optional("quiet_hours_start"): cv.time,
+    vol.Optional("quiet_hours_end"): cv.time,
+    vol.Optional("quiet_hours_channels"): vol.All(
+        cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
+    ),
+    vol.Optional("quiet_hours_fallback_channels"): vol.All(
+        cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
+    ),
+}
+PREFERENCES_SCHEMA = Schema(PREFERENCE_FIELDS)
 ACKNOWLEDGE_SCHEMA = Schema(
     {
         vol.Required("reminder_id"): cv.string,
@@ -527,27 +540,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             key in call.data for key in POLICY_FIELDS
         ):
             changes["delivery_policy"] = _policy_from_data(call.data)
-        recurrence_fields = {
-            "first_reminder",
-            "frequency",
-            "interval",
-            "weekdays",
-            "day_of_month",
-            "monthly_mode",
-            "monthly_weekday",
-            "monthly_week",
-            "end_date",
-            "occurrence_count",
-            "timezone",
-        }
-        if recurrence_fields.intersection(call.data):
-            if reminder.recurrence is None:
-                raise ReminderValidationError(
-                    "Recurrence fields can only update a recurring reminder"
-                )
-            changes["recurrence"] = _recurrence_from_data(
-                hass, call.data, reminder.recurrence
-            )
+        changes.update(_recurrence_edits(hass, call.data, reminder))
         updated = await manager.async_update(
             reminder.id, expected_user_id=reminder.user_id, **changes
         )
@@ -563,6 +556,10 @@ def async_register_services(hass: HomeAssistant) -> None:
         reminder = await _get_authorized(hass, manager, call, call.data["reminder_id"])
         if "due" in call.data and "duration" in call.data:
             raise ServiceValidationError("Provide due or duration, not both")
+        if call.data.get("wait_for_next_trigger") and "occurrence_id" in call.data:
+            raise ReminderValidationError(
+                "Occurrence snooze requires a duration or due time"
+            )
         if call.data.get("wait_for_next_trigger"):
             if "due" in call.data or "duration" in call.data:
                 raise ServiceValidationError(
@@ -574,6 +571,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             return {"reminder": updated.to_dict()} if call.return_response else None
         updated = await manager.async_snooze(
             reminder.id,
+            occurrence_id=call.data.get("occurrence_id"),
             expected_user_id=reminder.user_id,
             due=(
                 _parse_datetime(hass, call.data["due"]) if "due" in call.data else None
@@ -585,29 +583,9 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def set_preferences(call: ServiceCall) -> ServiceResponse:
         manager = _manager(hass)
         user_id = await _resolve_user(hass, call, call.data.get("user_id"))
-        policy = DeliveryPolicy(
-            channels=tuple(call.data["channels"]),
-            notify_targets=tuple(call.data["notify_targets"]),
-            mobile_app_services=tuple(call.data["mobile_app_services"]),
-            voice_targets=tuple(call.data["voice_targets"]),
-        )
         preferences = await manager.async_set_user_preferences(
             user_id,
-            policy,
-            **{
-                key: call.data[key]
-                for key in (
-                    "require_acknowledgement",
-                    "history_retention_days",
-                    "history_max_occurrences",
-                    "quiet_hours_enabled",
-                    "quiet_hours_start",
-                    "quiet_hours_end",
-                    "quiet_hours_channels",
-                    "quiet_hours_fallback_channels",
-                )
-                if key in call.data
-            },
+            **{key: value for key, value in call.data.items() if key != "user_id"},
         )
         if not call.return_response:
             return None
@@ -820,6 +798,52 @@ def _parse_datetime(hass: HomeAssistant, value: datetime | str) -> datetime:
             raise ServiceValidationError("Home Assistant timezone is invalid")
         parsed = parsed.replace(tzinfo=timezone)
     return dt_util.as_utc(parsed)
+
+
+def _recurrence_edits(
+    hass: HomeAssistant, data: Any, reminder: Reminder
+) -> dict[str, Any]:
+    """Parse schedule edits identically for voice, services and both panel editors."""
+    fields = {
+        "first_reminder",
+        "frequency",
+        "interval",
+        "weekdays",
+        "day_of_month",
+        "timezone",
+        "monthly_mode",
+        "monthly_weekday",
+        "monthly_week",
+        "end_date",
+        "occurrence_count",
+    }
+    editing = bool(fields.intersection(data))
+    repeat = data.get("repeat_schedule")
+    if data.get("restore_schedule"):
+        if editing or repeat is not None or "due" in data:
+            raise ReminderValidationError(
+                "Restoring a snooze cannot change the schedule"
+            )
+        return {"restore_schedule": True}
+    if repeat is False:
+        if editing or "due" not in data:
+            raise ReminderValidationError("Provide only a due time to stop repeating")
+        return {"recurrence": None}
+    if editing or repeat is True:
+        if reminder.recurrence is None and repeat is not True:
+            raise ReminderValidationError(
+                "Set repeat_schedule to true to start a recurring reminder"
+            )
+        if "due" in data:
+            raise ReminderValidationError("Use first_reminder for a recurring schedule")
+        if reminder.recurrence is None and not {"first_reminder", "frequency"}.issubset(
+            data
+        ):
+            raise ReminderValidationError(
+                "Converting to a series requires first_reminder and frequency"
+            )
+        return {"recurrence": _recurrence_from_data(hass, data, reminder.recurrence)}
+    return {}
 
 
 def _recurrence_from_data(

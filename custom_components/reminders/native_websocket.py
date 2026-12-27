@@ -33,6 +33,7 @@ from .recurrence import MonthlyMode, RecurrenceFrequency, Weekday
 from .services import (
     _parse_datetime,
     _policy_from_data,
+    _recurrence_edits,
     _recurrence_from_data,
     _source_from_data,
 )
@@ -284,6 +285,8 @@ UPDATE_NATIVE_SCHEDULED_SCHEMA: dict[Any, Any] = {
     ),
     vol.Optional("due"): cv.string,
     vol.Optional("user_id"): cv.string,
+    vol.Optional("repeat_schedule"): cv.boolean,
+    vol.Optional("restore_schedule"): cv.boolean,
     vol.Optional("first_reminder"): cv.string,
     vol.Optional("frequency"): vol.In(tuple(RecurrenceFrequency)),
     vol.Optional("interval"): vol.All(vol.Coerce(int), vol.Range(min=1)),
@@ -361,24 +364,7 @@ async def websocket_update_native_scheduled(
     ):
         changes["delivery_policy"] = _policy_from_data(msg)
 
-    recurrence_keys = {
-        "first_reminder",
-        "frequency",
-        "interval",
-        "weekdays",
-        "day_of_month",
-        "timezone",
-        "monthly_mode",
-        "monthly_weekday",
-        "monthly_week",
-        "end_date",
-        "occurrence_count",
-    }
-    if recurrence_keys.intersection(msg):
-        if reminder.recurrence is None:
-            raise HomeAssistantError("Recurrence fields require a recurring reminder")
-        changes["recurrence"] = _recurrence_from_data(hass, msg, reminder.recurrence)
-
+    changes.update(_recurrence_edits(hass, msg, reminder))
     updated = await async_update_native_scheduled(
         manager,
         reminder.id,

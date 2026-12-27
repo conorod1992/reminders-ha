@@ -15,6 +15,7 @@ from homeassistant.helpers import condition as condition_helper
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 
 from .models import (
     Reminder,
@@ -57,7 +58,13 @@ class _TriggerFailure:
 class NativeAutomationRuntime:
     """Attach and evaluate automation-native trigger/condition configurations."""
 
-    def __init__(self, hass: HomeAssistant, callback: NativeTriggerCallback) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        callback: NativeTriggerCallback,
+        health_changed: Callable[[str], None] | None = None,
+    ) -> None:
+        self._health_changed = health_changed
         self._hass = hass
         self._callback = callback
         self._trigger_entries: dict[tuple[str, str], _TriggerEntry] = {}
@@ -131,7 +138,8 @@ class NativeAutomationRuntime:
                 self._clear_trigger_failure(reference)
             for reminder_id in set(self._condition_entries) - set(conditions):
                 self._remove_conditions(reminder_id)
-            self._condition_failures.intersection_update(conditions)
+            for key in self._condition_failures.difference(conditions):
+                self._set_condition_failure(key, False)
 
             for reference, configs in desired.items():
                 failure = self._trigger_failures.get(reference)
@@ -165,11 +173,11 @@ class NativeAutomationRuntime:
                 "delivering rather than silently skipping the reminder",
                 reminder.id,
             )
-            self._condition_failures.add(reminder.id)
+            self._set_condition_failure(reminder.id, True)
             return True
         try:
             result = bool(entry.checker.async_check(variables={}))
-            self._condition_failures.discard(reminder.id)
+            self._set_condition_failure(reminder.id, False)
             return result
         except Exception:
             _LOGGER.exception(
@@ -177,7 +185,7 @@ class NativeAutomationRuntime:
                 "delivering rather than silently skipping the reminder",
                 reminder.id,
             )
-            self._condition_failures.add(reminder.id)
+            self._set_condition_failure(reminder.id, True)
             return True
 
     async def async_unload(self) -> None:
@@ -257,6 +265,8 @@ class NativeAutomationRuntime:
         )
         failure = _TriggerFailure(config_key=config_key, attempts=attempts)
         self._trigger_failures[reference] = failure
+        if current is None and self._health_changed is not None:
+            self._health_changed(reference[0])
         return failure
 
     def _schedule_trigger_retry(
@@ -302,10 +312,24 @@ class NativeAutomationRuntime:
                 self._trigger_retry_tasks.pop(reference, None)
 
     def _clear_trigger_failure(self, reference: tuple[str, str]) -> None:
-        self._trigger_failures.pop(reference, None)
+        if (
+            self._trigger_failures.pop(reference, None)
+            and self._health_changed is not None
+        ):
+            self._health_changed(reference[0])
         task = self._trigger_retry_tasks.pop(reference, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
+
+    def _set_condition_failure(self, reminder_id: str, failed: bool) -> None:
+        if (reminder_id in self._condition_failures) == failed:
+            return
+        if failed:
+            self._condition_failures.add(reminder_id)
+        else:
+            self._condition_failures.discard(reminder_id)
+        if self._health_changed is not None:
+            self._health_changed(reminder_id)
 
     async def _async_ensure_condition_entry(
         self,
@@ -330,9 +354,9 @@ class NativeAutomationRuntime:
                 "Unable to prepare native delivery conditions for reminder %s",
                 reminder_id,
             )
-            self._condition_failures.add(reminder_id)
+            self._set_condition_failure(reminder_id, True)
             return
-        self._condition_failures.discard(reminder_id)
+        self._set_condition_failure(reminder_id, False)
         self._condition_entries[reminder_id] = _ConditionEntry(key, checker)
 
     def invalidate_callbacks(self, reminder_id: str) -> None:
@@ -415,7 +439,7 @@ def _native_subscriptions(reminder: Reminder) -> dict[str, tuple[dict[str, Any],
 
 
 def _native_completion_armed(reminder: Reminder) -> bool:
-    return reminder.completion_armed
+    return reminder.completion_armed(dt_util.utcnow())
 
 
 def _config_key(configs: Iterable[dict[str, Any]]) -> tuple[str, ...]:
