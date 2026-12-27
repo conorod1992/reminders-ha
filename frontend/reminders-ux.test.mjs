@@ -330,3 +330,41 @@ test("a pending native save cannot change another form's transport or close its 
   assert.equal(calls[1].completion_triggers, undefined);
   assert.equal(dialog.closeCount, 1);
 });
+
+
+test("converting a one-time reminder preserves precision until the user edits its time or zone", () => {
+  const { panel, form } = makeSaveFixture();
+  panel._hass = { config: { time_zone: "Europe/Dublin" } };
+  const due = "2026-07-01T11:00:43.123456+00:00";
+  form._editingReminder = { due, activation_type: "time", recurring: false };
+  Object.assign(form.elements, {
+    date: { value: "2026-07-01" }, time: { value: "12:00" },
+    frequency: { value: "daily" }, interval: { value: "1" },
+    timezone: { value: "Europe/Dublin" }, end_date: { value: "" }, occurrence_count: { value: "" },
+  });
+  assert.equal(panel._recurrenceData(form).first_reminder, due);
+  form.elements.timezone.value = "UTC";
+  assert.equal(panel._recurrenceData(form).first_reminder, "2026-07-01T12:00:00");
+  form.elements.timezone.value = "Europe/Dublin";
+  form.elements.time.value = "12:01";
+  assert.equal(panel._recurrenceData(form).first_reminder, "2026-07-01T12:01:00");
+});
+
+test("stopping a series preserves the exact instant in a repeated hour", async () => {
+  const { panel, form, dialog } = makeSaveFixture();
+  panel._hass = { config: { time_zone: "Europe/Dublin" } };
+  const due = "2026-10-25T01:15:42.987654+00:00";
+  const original = { id: "series", due, activation_type: "time", recurring: true };
+  form._editingReminder = original;
+  form.elements.date.value = "2026-10-25";
+  form.elements.time.value = "01:15";
+  const sent = [];
+  panel._call = async (_op, data) => sent.push(data);
+  panel._load = async () => {};
+  await panel._saveReminder(dialog, form, original);
+  assert.equal(sent[0].repeat_schedule, false);
+  assert.equal(sent[0].due, due);
+  form.elements.time.value = "02:15";
+  await panel._saveReminder(dialog, form, original);
+  assert.equal(sent[1].due, "2026-10-25T02:15:00");
+});

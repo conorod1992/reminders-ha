@@ -869,7 +869,7 @@ class RemindersManagementPanel extends HTMLElement {
     for (const item of form.querySelectorAll(".trigger-advanced")) item.classList.toggle("hidden", !triggered);
     form.querySelector(".repeat-toggle")?.classList.toggle("hidden", triggered);
     this._syncTimeRequired(form);
-    if (triggered && form.elements.repeat) form.elements.repeat.checked = false;
+    // Hide the time controls without discarding the user's repeat choice.
     this._syncRecurrence(form, !triggered && Boolean(form.elements.repeat?.checked ?? form.dataset.recurring === "true"));
     this._syncTriggerType(form);
     for (const item of form.querySelectorAll(".context-option")) item.classList.toggle("hidden", triggered);
@@ -915,11 +915,23 @@ class RemindersManagementPanel extends HTMLElement {
     dialog.querySelector(".voice-label").classList.toggle("hidden", !selected.includes("voice"));
   }
 
+  _exactScheduleInstant(form) {
+    if (form._relativeDue) return form._relativeDue;
+    const due = form._editingReminder?.due;
+    if (!due) return null;
+    // The form shows only minutes. A change of schedule type alone must
+    // preserve hidden seconds and the original offset in a repeated hour.
+    const shown = zonedInputParts(due, this._hass.config.time_zone);
+    return shown.date === form.elements.date.value && shown.time === form.elements.time.value ? due : null;
+  }
+
   _recurrenceData(form) {
     const local = localDateTime(form.elements.date.value, form.elements.time.value);
     const anchor = form._editingReminder?.recurrence?.anchor_local;
+    const instant = !anchor && form.elements.timezone.value === this._hass.config.time_zone
+      ? this._exactScheduleInstant(form) : null;
     const data = {
-      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : local,
+      first_reminder: anchor?.slice(0, 16) === local.slice(0, 16) ? anchor : instant || local,
       frequency: form.elements.frequency.value,
       interval: Number(form.elements.interval.value),
       timezone: form.elements.timezone.value,
@@ -1118,7 +1130,7 @@ class RemindersManagementPanel extends HTMLElement {
       else if (unchanged && original.status === "waiting_for_context") lines.push("keep the current occurrence while checking its delivery rules");
       else if (unchanged && (!original.due || original.status !== "pending")) lines.push("keep the current status without scheduling another delivery");
       else {
-        const instant = unchanged ? original.due : form._relativeDue;
+        const instant = unchanged ? original.due : this._exactScheduleInstant(form);
         const next = instant
           ? scheduledInstantSummary(instant, timezone, language)
           : scheduledLocalSummary(form.elements.date.value, form.elements.time.value, timezone, language);
@@ -1219,7 +1231,7 @@ class RemindersManagementPanel extends HTMLElement {
       } else if (!reminder || reminder.recurring || reminder.activation_type === "trigger" || form._relativeDue
           || form.elements.date.value !== form._initialTimes?.date
           || form.elements.time.value !== form._initialTimes?.time) {
-        data.due = form._relativeDue || localDateTime(form.elements.date.value, form.elements.time.value);
+        data.due = this._exactScheduleInstant(form) || localDateTime(form.elements.date.value, form.elements.time.value);
       }
       if (recurring) data.missed_occurrence_policy = form.elements.missed_occurrence_policy.value;
     }
