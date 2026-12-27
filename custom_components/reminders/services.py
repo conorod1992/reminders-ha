@@ -56,6 +56,7 @@ from .models import (
     Reminder,
     TriggerRepeatPolicy,
     WhileAwaitingAcknowledgement,
+    parse_history_limit,
 )
 from .recurrence import (
     MAX_RECURRENCE_INTERVAL,
@@ -275,33 +276,46 @@ SNOOZE_SCHEMA = vol.All(
     ),
     cv.has_at_least_one_key("due", "duration", "wait_for_next_trigger"),
 )
-PREFERENCES_SCHEMA = Schema(
-    {
-        vol.Optional("user_id"): cv.string,
-        vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
-        vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
-        vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
-        vol.Optional("require_acknowledgement"): cv.boolean,
-        vol.Optional("history_retention_days"): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=3650)
-        ),
-        vol.Optional("history_max_occurrences"): vol.All(
-            vol.Coerce(int), vol.Range(min=10, max=5000)
-        ),
-        vol.Optional("remove_finished_one_time"): cv.boolean,
-        vol.Optional("quiet_hours_enabled"): cv.boolean,
-        vol.Optional("quiet_hours_hold"): cv.boolean,
-        vol.Optional("quiet_hours_start"): cv.time,
-        vol.Optional("quiet_hours_end"): cv.time,
-        vol.Optional("quiet_hours_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-        vol.Optional("quiet_hours_fallback_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-    }
-)
+
+
+def _history_limit(value: Any) -> int:
+    """Reject lossy conversions before a retention change can reach storage."""
+    try:
+        return parse_history_limit(value)
+    except ValueError as err:
+        raise vol.Invalid(str(err)) from err
+
+
+PREFERENCE_FIELDS = {
+    vol.Optional("user_id"): cv.string,
+    vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
+    vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+    vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
+    vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
+    vol.Optional("require_acknowledgement"): cv.boolean,
+    vol.Optional("history_retention_days"): vol.All(
+        _history_limit, vol.Range(min=1, max=3650)
+    ),
+    vol.Optional("history_max_occurrences"): vol.All(
+        _history_limit, vol.Range(min=10, max=5000)
+    ),
+    # HA's generic boolean treats every nonzero number as true. Deletion
+    # requires an explicit switch, including the usual HA on/off strings.
+    vol.Optional("remove_finished_one_time"): vol.All(
+        vol.Any(str, bool, 0, 1), cv.boolean
+    ),
+    vol.Optional("quiet_hours_enabled"): cv.boolean,
+    vol.Optional("quiet_hours_hold"): cv.boolean,
+    vol.Optional("quiet_hours_start"): cv.time,
+    vol.Optional("quiet_hours_end"): cv.time,
+    vol.Optional("quiet_hours_channels"): vol.All(
+        cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
+    ),
+    vol.Optional("quiet_hours_fallback_channels"): vol.All(
+        cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
+    ),
+}
+PREFERENCES_SCHEMA = Schema(PREFERENCE_FIELDS)
 ACKNOWLEDGE_SCHEMA = Schema(
     {
         vol.Required("reminder_id"): cv.string,

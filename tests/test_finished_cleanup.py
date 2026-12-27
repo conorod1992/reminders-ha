@@ -5,9 +5,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_components.reminders import services, websocket_api
 from custom_components.reminders.interop_manager import InteropReminderManager
 from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.models import DeliveryPolicy, ReminderStatus
+from custom_components.reminders.validation import vol
 from tests.conftest import FakeDispatcher
 from tests.test_scheduler_reliability import DAY, MIN, REQUIRED, START, daily
 from tests.test_scheduler_reliability import env as env
@@ -174,3 +176,55 @@ async def test_one_time_card_can_retry_or_snooze_after_history_aged_out(env, fai
         assert restored.scheduled_for is None
     finally:
         await restored.async_unload()
+
+
+@pytest.mark.parametrize("surface", ["service", "websocket", "manager"])
+@pytest.mark.parametrize(
+    ("key", "invalid"),
+    [
+        ("history_retention_days", True),
+        ("history_retention_days", 1.5),
+        ("history_max_occurrences", 10.1),
+        ("remove_finished_one_time", -1),
+        ("remove_finished_one_time", 0.1),
+    ],
+)
+async def test_invalid_preferences_cannot_enable_removal_or_reduce_retention(
+    env, surface, key, invalid
+):
+    """Malformed preferences must never shorten history or opt in to removal."""
+    m = env.manager
+    item = await m.async_create(user_id="u1", title="Keep me", due=START)
+    await env.tick(3 * DAY)
+    before = m._snapshot()
+    data = {"remove_finished_one_time": True, key: invalid}
+    if surface == "service":
+        with pytest.raises(vol.Invalid):
+            services.PREFERENCES_SCHEMA(data)
+    elif surface == "websocket":
+        with pytest.raises(vol.Invalid):
+            websocket_api.websocket_set_preferences._ws_schema(
+                {"type": "reminders/set_preferences", "id": 1, **data}
+            )
+    else:
+        with pytest.raises(ReminderValidationError):
+            await m.async_set_user_preferences("u1", **data)
+    assert m._snapshot() == before
+    assert (await m.async_get(item.id)).occurrence_history
+
+
+async def test_history_limits_accept_integer_settings_from_ha(env):
+    data = services.PREFERENCES_SCHEMA(
+        {"history_retention_days": "14", "history_max_occurrences": 100.0}
+    )
+    result = await env.manager.async_set_user_preferences("u1", **data)
+    assert result.history_retention_days == 14
+    assert result.history_max_occurrences == 100
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"), [(1, True), (0, False), ("on", True), ("off", False)]
+)
+def test_explicit_cleanup_switch_accepts_ha_booleans(setting, expected):
+    result = services.PREFERENCES_SCHEMA({"remove_finished_one_time": setting})
+    assert result["remove_finished_one_time"] is expected

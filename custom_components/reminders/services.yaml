@@ -600,7 +600,7 @@ set_user_preferences:
         boolean:
     history_retention_days:
       name: History retention days
-      description: Completed occurrence history older than this is removed; awaiting acknowledgement is protected.
+      description: Whole days to keep resolved history. Lowering the limit can immediately remove old history and eligible finished reminders.
       selector:
         number:
           min: 1
@@ -608,7 +608,7 @@ set_user_preferences:
           mode: box
     history_max_occurrences:
       name: Maximum retained occurrences
-      description: Per-reminder count cap in addition to the age limit.
+      description: Whole number of occurrences to keep per reminder. Unresolved actions are protected.
       selector:
         number:
           min: 10

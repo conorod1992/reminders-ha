@@ -186,6 +186,18 @@ class DeliveryPolicy:
         )
 
 
+def parse_history_limit(value: Any) -> int:
+    """Require whole numbers before applying a potentially destructive limit."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, bool) or not isinstance(value, int | str):
+        raise ValueError("History limits must be integers")
+    try:
+        return int(value)
+    except ValueError as err:
+        raise ValueError("History limits must be integers") from err
+
+
 @dataclass(frozen=True, slots=True)
 class UserPreferences:
     """Live defaults for one Home Assistant user."""
@@ -226,17 +238,16 @@ class UserPreferences:
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Deserialize preferences with conservative legacy defaults."""
         policy = data.get("default_delivery_policy", {})
-        for key in ("history_retention_days", "history_max_occurrences"):
-            if key in data and (
-                isinstance(data[key], bool) or not isinstance(data[key], int | str)
-            ):
-                raise ValueError("History limits must be integers")
         preferences = cls(
             default_delivery_policy=DeliveryPolicy.from_dict(policy),
             require_acknowledgement=bool(data.get("require_acknowledgement", False)),
             configured=bool(data.get("configured", bool(data))),
-            history_retention_days=int(data.get("history_retention_days", 90)),
-            history_max_occurrences=int(data.get("history_max_occurrences", 250)),
+            history_retention_days=parse_history_limit(
+                data.get("history_retention_days", 90)
+            ),
+            history_max_occurrences=parse_history_limit(
+                data.get("history_max_occurrences", 250)
+            ),
             remove_finished_one_time=data.get("remove_finished_one_time") is True,
             quiet_hours_enabled=bool(data.get("quiet_hours_enabled", False)),
             quiet_hours_hold=data.get("quiet_hours_hold") is True,

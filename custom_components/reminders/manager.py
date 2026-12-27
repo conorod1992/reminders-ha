@@ -48,6 +48,7 @@ from .models import (
     TriggerRepeatPolicy,
     UserPreferences,
     WhileAwaitingAcknowledgement,
+    parse_history_limit,
 )
 from .permissions import (
     ReminderPermissionError,
@@ -2645,6 +2646,16 @@ class ReminderManager:
         unknown = set(changes) - allowed
         if unknown:
             raise ReminderValidationError(f"Unsupported preferences: {sorted(unknown)}")
+        if not isinstance(changes.get("remove_finished_one_time", False), bool):
+            raise ReminderValidationError(
+                "Removal of finished reminders must be boolean"
+            )
+        try:
+            for field in ("history_retention_days", "history_max_occurrences"):
+                if field in changes:
+                    changes[field] = parse_history_limit(changes[field])
+        except ValueError as err:
+            raise ReminderValidationError(str(err)) from err
         async with self._lock:
             current = self._users.get(user_id, UserPreferences())
             if partial and current.default_delivery_policy != base:
@@ -2659,20 +2670,15 @@ class ReminderManager:
                     )
                 ),
                 configured=bool(changes.get("configured", True)),
-                history_retention_days=int(
-                    changes.get(
-                        "history_retention_days", current.history_retention_days
-                    )
+                history_retention_days=changes.get(
+                    "history_retention_days", current.history_retention_days
                 ),
-                history_max_occurrences=int(
-                    changes.get(
-                        "history_max_occurrences", current.history_max_occurrences
-                    )
+                history_max_occurrences=changes.get(
+                    "history_max_occurrences", current.history_max_occurrences
                 ),
                 remove_finished_one_time=changes.get(
                     "remove_finished_one_time", current.remove_finished_one_time
-                )
-                is True,
+                ),
                 quiet_hours_enabled=bool(
                     changes.get("quiet_hours_enabled", current.quiet_hours_enabled)
                 ),

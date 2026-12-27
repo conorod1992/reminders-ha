@@ -279,7 +279,7 @@ Default retention is:
 - **90 days**
 - **250 occurrences per reminder**
 
-Both can be changed in Preferences.
+In Preferences, choose a whole number from 1 to 3,650 days and from 10 to 5,000 occurrences per reminder.
 
 Pending deliveries, context waits, snoozes, in-flight attempts and occurrences still awaiting dismissal, manual completion or an external action are protected. They can exceed the count limit until resolved. A late completion or dismissal ages from the time of that action.
 

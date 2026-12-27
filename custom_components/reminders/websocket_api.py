@@ -44,6 +44,7 @@ from .recurrence import (
     preview_occurrences,
 )
 from .services import (
+    PREFERENCE_FIELDS,
     _parse_datetime,
     _policy_from_data,
     _recurrence_edits,
@@ -788,30 +789,8 @@ async def websocket_get_preferences(
 @websocket_command(
     {
         vol.Required("type"): f"{COMMAND_PREFIX}set_preferences",
-        vol.Optional("user_id"): cv.string,
-        vol.Optional("channels"): vol.All(cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]),
-        vol.Optional("notify_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
-        vol.Optional("mobile_app_services"): vol.All(cv.ensure_list, [cv.string]),
-        vol.Optional("voice_targets"): vol.All(cv.ensure_list, [cv.entity_id]),
-        vol.Optional("require_acknowledgement"): cv.boolean,
+        **PREFERENCE_FIELDS,
         vol.Optional("configured", default=True): cv.boolean,
-        vol.Optional("history_retention_days"): vol.All(
-            vol.Coerce(int), vol.Range(min=1, max=3650)
-        ),
-        vol.Optional("history_max_occurrences"): vol.All(
-            vol.Coerce(int), vol.Range(min=10, max=5000)
-        ),
-        vol.Optional("remove_finished_one_time"): cv.boolean,
-        vol.Optional("quiet_hours_enabled"): cv.boolean,
-        vol.Optional("quiet_hours_hold"): cv.boolean,
-        vol.Optional("quiet_hours_start"): cv.time,
-        vol.Optional("quiet_hours_end"): cv.time,
-        vol.Optional("quiet_hours_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
-        vol.Optional("quiet_hours_fallback_channels"): vol.All(
-            cv.ensure_list, [vol.In(SUPPORTED_CHANNELS)]
-        ),
     }
 )
 @async_response
