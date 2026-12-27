@@ -151,9 +151,10 @@ class ReminderManager:
         async with self._lock:
             if self._loaded:
                 return
-            self._reminders, self._users = deserialize_storage(
-                await self._store.async_load()
-            )
+            data = await self._store.async_load()
+            self._reminders, self._users = deserialize_storage(data)
+            if isinstance(self._store, ReminderStore):
+                self._store.preserve_unreadable(data, self._reminders, self._users)
             now = dt_util.utcnow()
             self._next_history_cleanup = now + timedelta(days=1)
             retained = {

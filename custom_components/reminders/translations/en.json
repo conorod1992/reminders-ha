@@ -10,6 +10,16 @@
       }
     }
   },
+  "issues": {
+    "storage_write": {
+      "title": "Reminders could not save changes",
+      "description": "Check free disk space, file permissions and the Home Assistant logs. Retry the edit after correcting the problem. Due reminders may be delayed until a save succeeds."
+    },
+    "unreadable_records": {
+      "title": "Some reminders or preferences could not be loaded",
+      "description": "The original records are preserved in Reminders storage and excluded from active reminders. Make a backup and follow the storage recovery instructions in the Reminders README."
+    }
+  },
   "services": {
     "create": {
       "description": "Create a one-time reminder with optional delivery, acknowledgement, and quiet-hours overrides.",

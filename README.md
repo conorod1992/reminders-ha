@@ -1084,7 +1084,11 @@ Migration from storage versions 1.0–1.7 preserves compatible reminder data, in
 
 Migration also supplies conservative defaults for features introduced after older schemas, including acknowledgement, quiet hours, trigger lifecycle state, escalation, mobile actions, and durable trigger-duration tracking.
 
-Malformed individual records are isolated rather than causing the entire Reminders store to be discarded.
+### Storage recovery
+
+If Home Assistant reports a Reminders write failure in **Settings → System → Repairs**, check free space, permissions and the logs. Retry any rejected edit after fixing the problem. A successful write to the affected store clears its notice. Overdue work retries with bounded backoff. A temporary I/O failure during setup asks Home Assistant to retry the entry.
+
+If a reminder or preference cannot be parsed, it stays out of the scheduler and the panel. Its raw record remains in the original file until the next save, which moves it into the private `data.quarantine` section of `.storage/reminders.storage`. The Repairs notice stays active while quarantined records exist. Back up the entire configuration, including hidden files. Restore from a known good backup or, with Home Assistant stopped, have an administrator examine the quarantined records offline. Correct and move each record back to its original collection under its original ID, taking care to preserve newer edits. Remove recovered copies from quarantine and restart. Never post raw storage files publicly. Invalid collection layouts block loading to prevent an empty overwrite.
 
 ## Deliberate limitations
 
@@ -1138,6 +1142,6 @@ npm test
 
 Run `python -m scripts.benchmark_reminders` from the repository root to measure history pages, in-memory changes, local atomic saves and event-loop delays. It uses synthetic reminders in a temporary directory. Compare runs on the same host and Home Assistant version.
 
-CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
+CI covers HA 2026.7.0, 2026.9.4, 2026.10.4, 2026.11.3 and the current pinned release, including a real disk and persistent notification recovery test. A non-blocking job checks the newest compatible Home Assistant package including pre-releases. CI additionally runs Hassfest, HACS validation and the [authenticated browser checks](frontend/e2e/README.md). The release workflow requires the same browser matrix to pass on the staged candidate.
 
 See [LICENSE](LICENSE).

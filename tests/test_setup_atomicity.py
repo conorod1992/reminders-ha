@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 from homeassistant.core import Event, State
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.util.file import WriteError
 
 from custom_components.reminders import async_setup_entry, async_unload_entry
 from custom_components.reminders.models import ActivationType, Reminder, ReminderStatus
@@ -34,8 +36,10 @@ class TrackingBus:
         return unsubscribe
 
 
+@pytest.mark.parametrize("disk_failure", [False, True])
 async def test_failed_setup_unloads_listeners_before_successful_retry(
     monkeypatch: pytest.MonkeyPatch,
+    disk_failure: bool,
 ) -> None:
     now = datetime.now(UTC)
     due = Reminder(
@@ -126,11 +130,19 @@ async def test_failed_setup_unloads_listeners_before_successful_retry(
     )
     entry = SimpleNamespace()
 
-    with pytest.raises(SaveError):
+    save = store.async_save
+
+    async def disk_error(_data):
+        raise WriteError("Disk full")
+
+    if disk_failure:
+        monkeypatch.setattr(store, "async_save", disk_error)
+    with pytest.raises(ConfigEntryNotReady if disk_failure else SaveError):
         await async_setup_entry(hass, entry)  # type: ignore[arg-type]
     assert active_state_callbacks == []
     assert bus.listeners == []
 
+    monkeypatch.setattr(store, "async_save", save)
     store.fail_on_calls.clear()
     await async_setup_entry(hass, entry)  # type: ignore[arg-type]
     assert len(active_state_callbacks) == 1

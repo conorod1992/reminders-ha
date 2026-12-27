@@ -9,7 +9,7 @@ from pathlib import Path
 
 REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements-test.txt"
 MINIMUM_VERSION = "2026.7.0"
-BASELINE_VERSION = "2026.9.4"
+BASELINES = (MINIMUM_VERSION, "2026.9.4", "2026.10.4", "2026.11.3")
 
 
 def versions(requirements: str) -> list[str]:
@@ -17,7 +17,7 @@ def versions(requirements: str) -> list[str]:
     pins = re.findall(r"^homeassistant==([0-9]+\.[0-9]+\.[0-9]+)$", requirements, re.M)
     if len(pins) != 1:
         raise ValueError("Expected exactly one stable homeassistant==version pin")
-    return list(dict.fromkeys((MINIMUM_VERSION, BASELINE_VERSION, pins[0])))
+    return list(dict.fromkeys((*BASELINES, pins[0])))
 
 
 def main() -> None:

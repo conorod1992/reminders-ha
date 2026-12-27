@@ -6,8 +6,10 @@ from contextlib import suppress
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util.file import WriteError
 
 from .const import DOMAIN
 from .conversation import async_register_conversation_api
@@ -46,7 +48,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) -> bool:
     """Set up Reminders from a config entry."""
     cleanup = PersistentCleanupCoordinator(hass)
-    await cleanup.async_load()
+    try:
+        await cleanup.async_load()
+    except (OSError, WriteError) as err:
+        raise ConfigEntryNotReady("Reminders cleanup storage is unavailable") from err
     hass.data[PERSISTENT_CLEANUP_COORDINATOR_DATA] = cleanup
     cleanup_unsub = async_register_persistent_cleanup(hass)
     hass.data[PERSISTENT_CLEANUP_DATA] = cleanup_unsub
@@ -62,7 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         await manager.async_load()
         await cleanup.async_reconcile(manager._reminders)
         await async_register_frontend(hass)
-    except BaseException:
+    except BaseException as err:
         # async_load can install listeners and timers before later recovery work
         # fails. Always tear down that partial runtime and preserve the original
         # setup exception.
@@ -71,6 +76,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RemindersConfigEntry) ->
         hass.data.pop(PERSISTENT_CLEANUP_COORDINATOR_DATA, None)
         with suppress(BaseException):
             await manager.async_unload()
+        if isinstance(err, (OSError, WriteError)):
+            raise ConfigEntryNotReady("Reminders storage is unavailable") from err
         raise
     entry.runtime_data = manager
     hass.data[DOMAIN] = manager

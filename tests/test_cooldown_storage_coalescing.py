@@ -82,10 +82,11 @@ def test_real_reminder_changes_are_never_coalesced() -> None:
 
 async def test_cooldown_only_save_is_debounced(
     monkeypatch: pytest.MonkeyPatch,
+    disk_store: ReminderStore,
 ) -> None:
     previous = _data(4)
     current = _data(5, updated_at="2026-09-03T02:00:01+00:00")
-    store = object.__new__(ReminderStore)
+    store = disk_store
     store._last_requested_data = previous
     delayed: list[tuple[Any, float]] = []
     immediate: list[StoredData] = []
@@ -110,6 +111,7 @@ async def test_cooldown_only_save_is_debounced(
 
 async def test_meaningful_save_supersedes_pending_cooldown_snapshot(
     monkeypatch: pytest.MonkeyPatch,
+    disk_store: ReminderStore,
 ) -> None:
     previous = _data(4)
     cooldown = _data(5, updated_at="2026-09-03T02:00:01+00:00")
@@ -118,7 +120,7 @@ async def test_meaningful_save_supersedes_pending_cooldown_snapshot(
         updated_at="2026-09-03T02:00:02+00:00",
         status="expired",
     )
-    store = object.__new__(ReminderStore)
+    store = disk_store
     store._last_requested_data = previous
     delayed: list[Any] = []
     immediate: list[StoredData] = []
@@ -286,18 +288,21 @@ async def test_cancellation_during_disk_io_cannot_detach_an_older_writer(
     loop = asyncio.get_running_loop()
     started, finished = asyncio.Event(), asyncio.Event()
     release = threading.Event()
-    write = disk_store._write_data
+    # Block the actual executor operation on both sides of HA's 2026.11 split.
+    owner = getattr(disk_store, "_io", disk_store)
+    method = "_write_data" if owner is disk_store else "_write"
+    write = getattr(owner, method)
 
-    def blocked_write(data: dict[str, Any]) -> None:
+    def blocked_write(_self: Any, *args: Any) -> None:
         loop.call_soon_threadsafe(started.set)
         try:
             if not release.wait(5):
                 raise TimeoutError("write blocked")
-            write(data)
+            write(*args)
         finally:
             loop.call_soon_threadsafe(finished.set)
 
-    monkeypatch.setattr(disk_store, "_write_data", blocked_write)
+    monkeypatch.setattr(type(owner), method, blocked_write)
     async with asyncio.timeout(7):
         task = asyncio.create_task(
             manager.async_update(reminder.id, title="In progress")

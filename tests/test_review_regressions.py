@@ -177,7 +177,9 @@ async def test_real_store_write_error_aborts_runtime_commit(monkeypatch, tmp_pat
     hass = SimpleNamespace(
         data={},
         state=CoreState.running,
-        config=SimpleNamespace(config_dir=str(tmp_path)),
+        config=SimpleNamespace(
+            config_dir=str(tmp_path), path=lambda *x: str(tmp_path.joinpath(*x))
+        ),
     )
     store = ReminderStore(hass)
     store._async_write_data = AsyncMock(side_effect=WriteError("disk full"))
