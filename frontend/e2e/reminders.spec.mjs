@@ -713,3 +713,38 @@ test("one disabled-by-default household sensor follows changes and reloads witho
     await reload();
   }
 });
+
+test("snoozing a delivered daily alert shows both dates and preserves the next occurrence", async ({ page }) => {
+  test.skip(process.env.HA_E2E_MUTATE !== "1" || process.env.HA_E2E_DISPOSABLE !== "1", "Disposable server only");
+  const panel = await openReminders(page);
+  const title = "Two dates " + Date.now();
+  const { reminder } = await callReminder(panel, "create_recurring", {
+    title, frequency: "daily", interval: 1, timezone: "UTC", occurrence_count: 3,
+    first_reminder: new Date(Date.now() + 4000).toISOString().slice(0, 19),
+    allow_manual_completion: true, acknowledgement_policy: "not_required", delivery_mode: "custom", channels: ["persistent_notification"],
+  });
+  const target = { reminder_id: reminder.id };
+  const read = async () => (await callReminder(panel, "get", target)).reminder;
+  try {
+    await expect.poll(async () => (await read()).occurrence_history[0].status, { timeout: 15000 }).toBe("delivered");
+    const regular = await read();
+    const card = panel.locator("article.card", { hasText: title });
+    await card.getByRole("button", { name: "Snooze", exact: true }).click();
+    await panel.locator("dialog").getByRole("button", { name: "10 minutes" }).click();
+    await expect(card).toContainText("Snoozed until");
+    const saved = await read();
+    const retry = saved.occurrence_history[0];
+    expect(retry.status).toBe("scheduled");
+    expect(retry.snoozed).toBe(true);
+    expect(saved.due).toBe(regular.due);
+    expect(saved.current_occurrence_id).toBe(regular.current_occurrence_id);
+    const format = (date) => panel.evaluate((element, value) => element._formatDate(value), date);
+    await expect(card.locator(".when")).toContainText(await format(retry.due));
+    await expect(card).toContainText("Next regular reminder " + await format(regular.due));
+    await expect(card.getByRole("button", { name: "Done now" })).toHaveCount(0);
+    await card.getByRole("button", { name: "Done", exact: true }).click();
+    await expect.poll(async () => (await read()).occurrence_history[0].status).toBe("completed");
+    expect((await read()).current_occurrence_id).toBe(regular.current_occurrence_id);
+    await expect(card).not.toContainText("Snoozed until");
+  } finally { await callReminder(panel, "delete", target); }
+});

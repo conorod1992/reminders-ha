@@ -884,6 +884,8 @@ An ordinary user cannot read or change another user's reminders.
 
 If a title matches zero reminders or more than one reminder, the tool asks for clarification. A partial title can suggest candidates. It cannot authorize an edit. For a date range, the list includes the earliest matching date of each series, even if an earlier occurrence is still pending. A projected date appears as `forecast: true`. The real schedule remains unchanged.
 
+When you snooze a delivered repeating reminder, the confirmation gives the retry time in `snoozed_until`. The regular series keeps its own `due` date. Upcoming and voice lists put the earliest alert first. A committed snooze is never labelled as a forecast. If manual completion is enabled, marking a snoozed notification done completes that occurrence. When several alerts need action, select the date you want to complete.
+
 Tool responses contain a compact summary. Use the details tool for the message, recurrence and up to five outstanding dates, or page through history. Tool responses exclude mobile action tokens, delivery destinations and raw trigger payloads.
 
 ### Assist satellites without a signed-in user

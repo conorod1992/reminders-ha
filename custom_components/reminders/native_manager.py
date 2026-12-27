@@ -23,7 +23,7 @@ from .manager import (
     _find_occurrence,
     _new_occurrence,
     _replace_occurrence,
-    _resolve_automatic_occurrence,
+    _resolve_completed_occurrence,
     _retrying_delivery,
     _sanitise_trigger_context,
     _trigger_waiting_status,
@@ -656,7 +656,7 @@ class NativeReminderManager(ReminderManager):
                 trigger_context=_sanitise_trigger_context(context),
                 next_escalation_at=None,
             )
-            updated = _resolve_automatic_occurrence(current, completed, now)
+            updated = _resolve_completed_occurrence(current, completed, now)
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)

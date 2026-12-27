@@ -555,6 +555,7 @@ class ReminderManager:
         recurring: bool | None = None,
         activation_type: ActivationType | None = None,
         statuses: set[ReminderStatus] | None = None,
+        include_pending_snoozes: bool = False,
         source: str | None = None,
         source_id: str | None = None,
         limit: int = 500,
@@ -577,7 +578,11 @@ class ReminderManager:
                 and (
                     recurring is None or (reminder.recurrence is not None) is recurring
                 )
-                and (statuses is None or reminder.status in statuses)
+                and (
+                    statuses is None
+                    or reminder.status in statuses
+                    or (include_pending_snoozes and bool(reminder.pending_snoozes))
+                )
                 and (source is None or reminder.source == source)
                 and (source_id is None or reminder.source_id == source_id)
                 and (predicate is None or predicate(reminder))
@@ -1658,6 +1663,7 @@ class ReminderManager:
             reminder = self._require(reminder_id, expected_user_id=expected_user_id)
             if not reminder.allow_manual_completion:
                 raise ReminderValidationError("Manual completion is not enabled")
+            snoozed_ids = {row.id for row in reminder.pending_snoozes}
             candidates = [
                 item
                 for item in reminder.occurrence_history
@@ -1667,6 +1673,10 @@ class ReminderManager:
                         OccurrenceStatus.DELIVERED,
                         OccurrenceStatus.AWAITING_ACKNOWLEDGEMENT,
                     }
+                    or item.id in snoozed_ids
+                    # A provider may still be sending today's retry. Its claim
+                    # must not make tomorrow the only candidate for "Done".
+                    or (item.snoozed and item.status is OccurrenceStatus.DELIVERING)
                     or (
                         item.status is OccurrenceStatus.SCHEDULED
                         and reminder.activation_type is ActivationType.TIME
@@ -1678,13 +1688,14 @@ class ReminderManager:
                 and (occurrence_id is None or item.id == occurrence_id)
             ]
             if occurrence_id is None:
-                delivered = [
+                outstanding = [
                     item
                     for item in candidates
                     if item.status is not OccurrenceStatus.SCHEDULED
+                    or item.id in snoozed_ids
                 ]
-                if delivered:
-                    candidates = delivered
+                if outstanding:
+                    candidates = outstanding
                 elif reminder.recurrence and _recently_resolved(
                     reminder, dt_util.utcnow()
                 ):
@@ -1703,30 +1714,7 @@ class ReminderManager:
                 completion_reason="done",
                 next_escalation_at=None,
             )
-            history = _replace_occurrence(list(reminder.occurrence_history), completed)
-            if reminder.recurrence is not None:
-                updated = _resolve_series_occurrence(reminder, history, completed, now)
-            else:
-                status = reminder.status
-                current_occurrence_id = reminder.current_occurrence_id
-                if completed.id == current_occurrence_id:
-                    if (
-                        reminder.activation_type is ActivationType.TRIGGER
-                        and reminder.repeat_policy is not TriggerRepeatPolicy.ONCE
-                    ):
-                        status = _trigger_waiting_status(
-                            now, reminder.available_from, reminder.expires_at
-                        )
-                        current_occurrence_id = None
-                    else:
-                        status = ReminderStatus.COMPLETED
-                updated = reminder.updated(
-                    occurrence_history=tuple(history),
-                    status=status,
-                    current_occurrence_id=current_occurrence_id,
-                    updated_at=now,
-                )
-                updated = _preserve_trigger_attention(updated, now)
+            updated = _resolve_completed_occurrence(reminder, completed, now)
             candidate = dict(self._reminders)
             candidate[reminder.id] = updated
             await self._async_persist_state(candidate, self._users)
@@ -2086,7 +2074,7 @@ class ReminderManager:
                 trigger_context=_sanitise_trigger_context(context),
                 next_escalation_at=None,
             )
-            updated = _resolve_automatic_occurrence(current, completed, now)
+            updated = _resolve_completed_occurrence(current, completed, now)
             candidate = dict(self._reminders)
             candidate[reminder_id] = updated
             await self._async_persist_state(candidate, self._users)
@@ -4919,7 +4907,7 @@ def _historical_snooze(reminder: Reminder, item: Occurrence) -> bool:
     )
 
 
-def _resolve_automatic_occurrence(
+def _resolve_completed_occurrence(
     current: Reminder, completed: Occurrence, now: datetime
 ) -> Reminder:
     """Finish the selected occurrence without cancelling a newer schedule."""

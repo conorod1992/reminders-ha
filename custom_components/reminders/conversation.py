@@ -379,7 +379,9 @@ def _tools() -> list[llm.Tool]:
         RemindersTool(
             "snooze_reminder",
             "Repeat a delivered alert by due time or minutes. Use occurrence_id to "
-            "select an alert. Use wait_for_next_trigger to wait for a new event.",
+            "select an alert. Use wait_for_next_trigger to wait for a new event. "
+            "Confirm snoozed_until when present. A series may have a separate "
+            "next due date.",
             Schema(
                 vol.All(
                     Schema(
@@ -469,8 +471,17 @@ def _compact_reminder(reminder: Reminder, *, details: bool = False) -> dict[str,
         "status": reminder.status.value,
         "due": reminder.due.isoformat() if reminder.due else None,
     }
+    if pending := reminder.pending_snoozes:
+        data["next_snooze_due"] = min(item.due for item in pending).isoformat()
+        if details and reminder.allow_manual_completion:
+            data["snoozed_occurrences"] = [
+                _occurrence_result(row)
+                for row in sorted(pending, key=lambda row: row.due)[:5]
+            ]
     if reminder.trigger_summary:
         data["trigger_summary"] = reminder.trigger_summary
+    if reminder.snoozed_until and reminder.due is None:
+        data["triggers_muted_until"] = reminder.snoozed_until.isoformat()
     if reminder.recurrence:
         rule = reminder.recurrence
         data["recurrence"] = {
@@ -522,27 +533,22 @@ def _compact_reminder(reminder: Reminder, *, details: bool = False) -> dict[str,
 def _projected_date(reminder: Reminder, after: datetime | None) -> datetime | None:
     """Find the first matching date without advancing or replaying the series."""
     due = reminder.due
-    dates = [
-        row.due
-        for row in reminder.occurrence_history
-        if row.status is OccurrenceStatus.SCHEDULED
-        and row.snoozed
-        and (after is None or row.due >= after)
-    ]
-    if due is not None:
-        if after is None or due >= after:
-            dates.append(due)
-        elif (
-            reminder.status is ReminderStatus.PENDING
-            and reminder.recurrence
-            and not reminder.paused
-        ):
-            cursor = max(
-                due, reminder.scheduled_due or due, after - timedelta(microseconds=1)
-            )
-            if candidate := next_due_after(reminder.recurrence, cursor):
-                dates.append(candidate)
-    return min(dates, default=None)
+    actual = reminder.next_list_due(after)
+    if (
+        due is not None
+        and after is not None
+        and due < after
+        and reminder.status is ReminderStatus.PENDING
+        and reminder.recurrence
+        and not reminder.paused
+    ):
+        cursor = max(
+            due, reminder.scheduled_due or due, after - timedelta(microseconds=1)
+        )
+        candidate = next_due_after(reminder.recurrence, cursor)
+        if candidate is not None and (actual is None or candidate < actual):
+            return candidate
+    return actual
 
 
 def _check_satellite_fields(actor: Actor, args: dict[str, Any]) -> None:
@@ -687,10 +693,11 @@ async def _list(
     reminders, total = await _manager(hass).async_list_page(
         user_id=user_id,
         statuses=statuses,
+        include_pending_snoozes=True,
         query=args.get("query"),
         due_after=after,
         due_before=before,
-        project_due=project if after or before else None,
+        project_due=project,
         recurring=args.get("recurring"),
         activation_type=(
             ActivationType(args["activation_type"])
@@ -700,17 +707,22 @@ async def _list(
         limit=args["limit"],
         offset=args.get("offset", 0),
     )
+
+    def summary(item: Reminder) -> dict[str, Any]:
+        data = _compact_reminder(item)
+        if date := projections.get(item.id):
+            data["due"] = date.isoformat()
+            if any(row.due == date for row in item.pending_snoozes):
+                data["next_snooze_due"] = data["due"]
+            else:
+                data["forecast"] = True
+        if (after or before) and data.get("next_snooze_due") != data["due"]:
+            # Do not mention today's retry in an answer about tomorrow.
+            data.pop("next_snooze_due", None)
+        return data
+
     return {
-        "reminders": [
-            {
-                **_compact_reminder(item),
-                "due": projections[item.id].isoformat(),
-                "forecast": True,
-            }
-            if item.id in projections
-            else _compact_reminder(item)
-            for item in reminders
-        ],
+        "reminders": [summary(item) for item in reminders],
         "total": total,
         "offset": args.get("offset", 0),
         "next_offset": args.get("offset", 0) + len(reminders),
@@ -922,7 +934,15 @@ async def _snooze(
             due=_parse_datetime(hass, args["due"]) if "due" in args else None,
             duration=timedelta(minutes=args["minutes"]) if "minutes" in args else None,
         )
-    return {"reminder": _compact_reminder(updated, details=True)}
+    result = {"reminder": _compact_reminder(updated, details=True)}
+    if not args.get("wait_for_next_trigger"):
+        # Several delivered alerts may have independent retries. Confirm the
+        # one this request moved, even if a different alert will fire first.
+        previous = {row.id: row.due for row in reminder.pending_snoozes}
+        for row in updated.pending_snoozes:
+            if previous.get(row.id) != row.due:
+                return {**result, "snoozed_until": row.due.isoformat()}
+    return result
 
 
 async def _acknowledge(

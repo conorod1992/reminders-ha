@@ -12,6 +12,7 @@ import {
   recurrenceSummary,
   suggestedStates,
   triggerRepeatSummary,
+  upcomingDue,
   upcomingSection,
   relativeTime,
   reminderNextStep,
@@ -316,15 +317,16 @@ class RemindersManagementPanel extends HTMLElement {
     card.className = "card";
     const when = document.createElement("div");
     when.className = "when";
+    const due = upcomingDue(reminder);
     when.textContent = reminder.activation_type === "trigger"
       ? (reminder.trigger_summary || "Waiting for trigger")
       : reminder.paused ? "Series paused"
         : reminder.status === "waiting_for_context"
           ? `Due ${this._formatDate(reminder.scheduled_due || reminder.due)}`
-          : this._formatDate(reminder.due);
-    if (reminder.activation_type === "time" && reminder.due && !reminder.paused
+          : this._formatDate(due);
+    if (reminder.activation_type === "time" && due && !reminder.paused
         && ["pending", "waiting_for_trigger", "inactive_before_available_from"].includes(reminder.status)) {
-      const relative = document.createElement("span"); relative.className = "relative"; relative.textContent = relativeTime(reminder.due, this._hass.locale?.language); when.append(relative);
+      const relative = document.createElement("span"); relative.className = "relative"; relative.textContent = relativeTime(due, this._hass.locale?.language); when.append(relative);
     }
     const body = document.createElement("div");
     const title = document.createElement("div");
@@ -343,6 +345,12 @@ class RemindersManagementPanel extends HTMLElement {
     const values = reminder.activation_type === "trigger"
       ? [displayStatus, triggerRepeatSummary(reminder), reminder.cooldown_seconds ? `At least ${this._duration(reminder.cooldown_seconds)} between reminders` : null, reminder.complete_when_summary ? `Automatically completes ${reminder.complete_when_summary.toLowerCase()}` : null, reminder.escalation ? `Keeps reminding after ${reminder.escalation.initial_delay_minutes} min until handled` : null, deliverySummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null), acknowledgementSummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null)].filter(Boolean)
       : [recurrenceSummary(reminder, this._hass.locale?.language), reminder.deliver_when_summary ? `After the scheduled time, ${reminder.deliver_when_summary.toLowerCase()}` : null, reminder.complete_when_summary ? `Automatically completes ${reminder.complete_when_summary.toLowerCase()}` : null, reminder.escalation ? `Keeps reminding after ${reminder.escalation.initial_delay_minutes} min until handled` : null, deliverySummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null), acknowledgementSummary(reminder, reminder.user_id === this._hass?.user?.id ? this._preferences : null)].filter(Boolean);
+    if (reminder.next_snooze_due) {
+      values.push("Snoozed until " + this._formatDate(reminder.next_snooze_due));
+      if (reminder.status === "pending" && reminder.recurring && reminder.due && due !== reminder.due) {
+        values.push("Next regular reminder " + this._formatDate(reminder.due));
+      }
+    }
     if (reminder.delivery_errors?.length) values.push(`Delivery issues: ${reminder.delivery_errors.join(", ")}`);
     if (reminder.owner_name) values.push(reminder.owner_name);
     if (reminder.managed_externally && reminder.source) values.push(`Managed by ${reminder.source}`);
@@ -359,6 +367,7 @@ class RemindersManagementPanel extends HTMLElement {
     actions.className = "actions";
     const outstanding = outstandingOccurrences(reminder);
     const single = outstanding.length === 1 ? outstanding[0] : null;
+    const retrying = ["scheduled", "delivering"].includes(single?.status);
     const upcomingTask = currentCompletableOccurrence(reminder);
     if (upcomingTask) {
       actions.append(this._action("Done now", () => this._complete(reminder, upcomingTask.id)));
@@ -368,7 +377,7 @@ class RemindersManagementPanel extends HTMLElement {
     if (single && reminder.allow_manual_completion) {
       actions.append(this._action("Done", () => this._complete(reminder, single.id)));
     }
-    if (single && !single.external_action_id) {
+    if (single && !retrying && !single.external_action_id) {
       for (const item of reminder.external_actions || []) {
         actions.append(this._action(item.label, () => this._externalAction(reminder, single.id, item.id)));
       }
@@ -381,7 +390,9 @@ class RemindersManagementPanel extends HTMLElement {
       actions.append(this._action("Retry now", () => this._retryFailed(reminder)));
     }
     const current = reminder.occurrence_history?.find((item) => item.id === reminder.current_occurrence_id);
-    if (!reminder.paused && outstanding.length < 2) {
+    const alreadySnoozed = retrying
+      || (!single && reminder.recurring && reminder.next_snooze_due && !current?.snoozed);
+    if (!reminder.paused && !alreadySnoozed && outstanding.length < 2) {
       actions.append(this._action("Snooze", () => this._openSnooze(reminder, single?.id)));
     }
     if (!reminder.paused && current?.snoozed && current.status === "scheduled" && reminder.activation_type === "time") {
@@ -421,14 +432,17 @@ class RemindersManagementPanel extends HTMLElement {
       when.textContent = this._formatDate(occurrence.scheduled_due || occurrence.due);
       const actions = document.createElement("div");
       actions.className = "actions";
-      actions.append(this._action("Snooze", () => this._openSnooze(reminder, occurrence.id)));
+      const retrying = ["scheduled", "delivering"].includes(occurrence.status);
+      if (!retrying) {
+        actions.append(this._action("Snooze", () => this._openSnooze(reminder, occurrence.id)));
+      }
       if (reminder.allow_manual_completion) {
         actions.append(this._action("Done", () => this._complete(reminder, occurrence.id)));
       }
       if (occurrence.status === "awaiting_acknowledgement") {
         actions.append(this._action("Dismiss", () => this._acknowledge(reminder, occurrence.id)));
       }
-      if (!occurrence.external_action_id) {
+      if (!retrying && !occurrence.external_action_id) {
         for (const item of reminder.external_actions || []) {
           actions.append(this._action(item.label, () => this._externalAction(reminder, occurrence.id, item.id)));
         }

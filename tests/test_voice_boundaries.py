@@ -1,5 +1,6 @@
 """Voice tool identity, private data minimisation and projected series dates."""
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime
@@ -11,14 +12,16 @@ from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.reminders import conversation as voice
-from custom_components.reminders import voice_access
+from custom_components.reminders import voice_access, websocket_registration
 from custom_components.reminders.config_flow import SatelliteOptionsFlow
 from custom_components.reminders.const import SATELLITE_OWNERS
+from custom_components.reminders.manager import ReminderValidationError
 from custom_components.reminders.recurrence import RecurrenceFrequency, RecurrenceRule
 from tests.test_conversation_tools import Auth, context
 from tests.test_conversation_tools import runtime as runtime
 from tests.test_scheduler_reliability import DAY, MIN, REQUIRED, START, daily
 from tests.test_scheduler_reliability import env as env
+from tests.test_trigger_boundaries import EVERY, NAMED
 
 
 def satellite(user_id=None):
@@ -219,3 +222,236 @@ async def test_all_voice_outputs_exclude_action_tokens(env, local):
     data = json.dumps(results)
     assert "notification_action_token" not in data and "trigger_context" not in data
     assert task.occurrence_history[0].notification_action_token not in data
+
+
+async def test_confirm_and_list_snooze_separately_from_the_next_series_date(env, local):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Daily", recurrence=daily()
+    )
+    await env.tick(MIN)
+    # A different reminder falls between the retry and tomorrow's regular alert.
+    await m.async_create(user_id="u1", title="Later", due=START + 20 * MIN)
+    ctx = context("u1")
+    args = {"reminder_id": task.id}
+    reply = await voice._snooze(local, {**args, "minutes": 10}, ctx)
+    retry = START + 11 * MIN
+    regular = START + DAY + MIN
+    assert reply["snoozed_until"] == retry.isoformat()
+    assert reply["reminder"]["due"] == regular.isoformat()
+    details = (await voice._get(local, args, ctx))["reminder"]
+    assert details["next_snooze_due"] == retry.isoformat()
+    assert "notification_action_token" not in json.dumps([reply, details])
+    for filters in ({}, {"due_before": retry.isoformat()}):
+        result = await voice._list(local, {"limit": 1, **filters}, ctx)
+        first = result["reminders"][0]
+        assert first["id"] == task.id and first["due"] == retry.isoformat()
+        assert "forecast" not in first
+    tomorrow = await voice._list(
+        local, {"limit": 1, "due_after": regular.isoformat()}, ctx
+    )
+    assert tomorrow["reminders"][0]["due"] == regular.isoformat()
+    assert "forecast" not in tomorrow["reminders"][0]
+    assert "next_snooze_due" not in tomorrow["reminders"][0]
+    for after, before in [(None, None), (None, retry), (regular, regular)]:
+        page, _ = await websocket_registration._upcoming_page(
+            local,
+            user_id="u1",
+            query=None,
+            source=None,
+            source_id=None,
+            due_after=after,
+            due_before=before,
+            limit=1,
+            offset=0,
+        )
+        assert page[0].id == task.id
+    row = websocket_registration._serialize_summary(page[0], {})
+    assert row["next_snooze_due"] == retry.isoformat()
+    assert row["due"] == regular.isoformat() and not row["occurrence_history"]
+    await env.tick(11 * MIN)
+    after_retry = (await voice._get(local, args, ctx))["reminder"]
+    assert "next_snooze_due" not in after_retry
+    assert "next_snooze_due" not in websocket_registration._serialize_summary(
+        await m.async_get(task.id), {}
+    )
+
+
+async def test_confirm_selected_snooze_even_with_an_earlier_retry_pending(env, local):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Daily", recurrence=daily(), acknowledgement_policy=REQUIRED
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    ctx = context("u1")
+    for minutes, row in zip(
+        (10, 20), (await m.async_get(task.id)).occurrence_history[:2], strict=True
+    ):
+        reply = await voice._snooze(
+            local,
+            {"reminder_id": task.id, "occurrence_id": row.id, "minutes": minutes},
+            ctx,
+        )
+        assert reply["snoozed_until"] == (env.clock.now + minutes * MIN).isoformat()
+        assert (
+            reply["reminder"]["next_snooze_due"]
+            == (env.clock.now + 10 * MIN).isoformat()
+        )
+    second = (env.clock.now + 20 * MIN).isoformat()
+    result = await voice._list(
+        local, {"due_after": second, "due_before": second, "limit": 1}, ctx
+    )
+    assert result["reminders"][0]["next_snooze_due"] == second
+    assert "forecast" not in result["reminders"][0]
+    await m.async_pause(task.id)
+    assert (
+        "next_snooze_due"
+        not in (await voice._get(local, {"reminder_id": task.id}, ctx))["reminder"]
+    )
+
+
+async def test_voice_wait_for_trigger_does_not_confirm_a_timed_retry(env, local):
+    m = env.manager
+    task = await m.async_create_triggered(user_id="u1", title="Parcel", trigger=NAMED)
+    await m.async_fire_named_trigger("job", user_id="u1")
+    reply = await voice._snooze(
+        local, {"reminder_id": task.id, "wait_for_next_trigger": True}, context("u1")
+    )
+    assert "snoozed_until" not in reply and "next_snooze_due" not in reply["reminder"]
+    muted = await voice._snooze(
+        local, {"reminder_id": task.id, "minutes": 10}, context("u1")
+    )
+    assert "snoozed_until" not in muted and muted["reminder"]["due"] is None
+    assert muted["reminder"]["triggers_muted_until"] == (START + 10 * MIN).isoformat()
+
+
+async def test_done_during_a_snooze_cannot_consume_the_following_date(env, local):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Daily", recurrence=daily(), allow_manual_completion=True
+    )
+    await env.tick(MIN)
+    ctx = context("u1")
+    args = {"reminder_id": task.id}
+    await voice._snooze(local, {**args, "minutes": 10}, ctx)
+    before = await m.async_get(task.id)
+    result = await voice._complete(local, args, ctx)
+    assert result["occurrence"]["id"] == task.current_occurrence_id
+    assert (
+        await m.async_get(task.id)
+    ).current_occurrence_id == before.current_occurrence_id
+    await env.tick(11 * MIN)
+    assert len(env.dispatcher.calls) == 1
+    await env.tick(DAY + MIN)
+    assert len(env.dispatcher.calls) == 2
+
+
+async def test_retry_after_a_limited_series_ends_is_still_upcoming(env, local):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Daily", recurrence=daily(2)
+    )
+    await env.tick(MIN)
+    await m.async_snooze(task.id, duration=2 * DAY)
+    await env.tick(DAY + MIN)
+    page = await voice._list(local, {"limit": 1}, context("u1"))
+    assert page["total"] == 1
+    assert page["reminders"][0]["due"] == (START + 2 * DAY + MIN).isoformat()
+    tasks, total = await websocket_registration._upcoming_page(
+        local,
+        user_id="u1",
+        query=None,
+        source=None,
+        source_id=None,
+        due_after=None,
+        due_before=None,
+        limit=1,
+        offset=0,
+    )
+    assert total == 1 and tasks[0].id == task.id
+    await env.tick(2 * DAY + MIN)
+    assert len(env.dispatcher.calls) == 3
+    assert (await voice._list(local, {"limit": 1}, context("u1")))["total"] == 0
+
+
+async def test_done_while_retry_is_sending_cannot_complete_tomorrow(
+    env, local, monkeypatch
+):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Timed", recurrence=daily(), allow_manual_completion=True
+    )
+    await env.tick(MIN)
+    await m.async_snooze(task.id, duration=10 * MIN)
+    entered, release = asyncio.Event(), asyncio.Event()
+    deliver = env.dispatcher.async_deliver
+
+    async def slow(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await deliver(*args, **kwargs)
+
+    monkeypatch.setattr(env.dispatcher, "async_deliver", slow)
+    sending = asyncio.create_task(env.tick(11 * MIN))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        reply = await voice._complete(local, {"reminder_id": task.id}, context("u1"))
+        assert reply["occurrence"]["id"] == task.current_occurrence_id
+    finally:
+        release.set()
+        await sending
+    saved = await m.async_get(task.id)
+    assert (
+        saved.due == START + DAY + MIN
+        and saved.occurrence_history[0].status == "completed"
+    )
+
+
+async def test_manual_trigger_retry_can_finish_before_redelivery(env, local):
+    m = env.manager
+    task = await m.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=EVERY,
+        allow_manual_completion=True,
+    )
+    await m.async_fire_named_trigger("job", user_id="u1")
+    ctx = context("u1")
+    args = {"reminder_id": task.id}
+    reply = await voice._snooze(local, {**args, "minutes": 10}, ctx)
+    row = reply["reminder"]["snoozed_occurrences"][0]
+    assert row["due"] == reply["snoozed_until"]
+    await voice._complete(local, {**args, "occurrence_id": row["id"]}, ctx)
+    saved = await m.async_get(task.id)
+    assert saved.due is saved.snoozed_until is None
+    await env.tick(10 * MIN)
+    assert len(env.dispatcher.calls) == 1
+    await m.async_fire_named_trigger("job", user_id="u1")
+    assert len(env.dispatcher.calls) == 2
+
+
+async def test_ambiguous_snoozes_require_an_explicit_done_target(env, local):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1",
+        title="Daily",
+        recurrence=daily(),
+        acknowledgement_policy=REQUIRED,
+        allow_manual_completion=True,
+    )
+    await env.tick(MIN)
+    await env.tick(DAY + MIN)
+    for row in (await m.async_get(task.id)).occurrence_history[:2]:
+        await m.async_snooze(task.id, occurrence_id=row.id, duration=MIN)
+    ctx = context("u1")
+    args = {"reminder_id": task.id}
+    with pytest.raises(ReminderValidationError, match="occurrence_id"):
+        await voice._complete(local, args, ctx)
+    retries = (await voice._get(local, args, ctx))["reminder"]["snoozed_occurrences"]
+    assert len(retries) == 2
+    await voice._complete(local, {**args, "occurrence_id": retries[1]["id"]}, ctx)
+    saved = await m.async_get(task.id)
+    assert saved.due == START + 2 * DAY + MIN
+    assert [row.id for row in saved.pending_snoozes] == [retries[0]["id"]]

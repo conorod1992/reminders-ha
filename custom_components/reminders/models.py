@@ -597,6 +597,43 @@ class Reminder:
         )
 
     @property
+    def pending_snoozes(self) -> tuple[Occurrence, ...]:
+        """Return timed snoozes that can still be sent, including older alerts."""
+        if self.paused:
+            return ()
+        return tuple(
+            item
+            for item in self.occurrence_history
+            if item.snoozed
+            and item.status is OccurrenceStatus.SCHEDULED
+            and (
+                self.activation_type is not ActivationType.TRIGGER
+                or self.expires_at is None
+                or item.due < self.expires_at
+                or item.retry_delivery
+            )
+        )
+
+    def next_list_due(self, after: datetime | None = None) -> datetime | None:
+        """Order actual alerts without replacing the editable series date."""
+        dates = [item.due for item in self.pending_snoozes]
+        # A finished series can still have an older snooze in flight. Its
+        # retained final delivery time is history, not another scheduled send.
+        if self.due is not None and (
+            not dates
+            or self.status
+            in {
+                ReminderStatus.PENDING,
+                ReminderStatus.WAITING_FOR_CONTEXT,
+                ReminderStatus.WAITING_FOR_TRIGGER,
+            }
+        ):
+            dates.append(self.due)
+        return min(
+            (date for date in dates if after is None or date >= after), default=None
+        )
+
+    @property
     def completion_armed(self) -> bool:
         """A snoozed notification is still actionable after its parent moves on."""
         return self.status in {

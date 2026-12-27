@@ -113,3 +113,14 @@ test("many outstanding occurrences are bounded and link to existing History view
   historyButton.onclick();
   assert.equal(panel._view, "history");
 });
+
+test("Done on a snoozed alert targets the retry instead of tomorrow", async () => {
+  const panel = makePanel();
+  const task = reminder([{ ...past[0], status: "scheduled", snoozed: true, due: "2026-10-01T12:10:00Z" }]);
+  task.next_snooze_due = task.occurrence_history[0].due;
+  const card = panel._reminderCard(task);
+  const buttons = card.children[2].children.filter((node) => node.tag === "button");
+  assert.deepEqual(buttons.map((node) => node.textContent), ["Done"]);
+  await buttons[0].onclick();
+  assert.equal(panel.doneId, "previous-1");
+});
