@@ -625,7 +625,7 @@ For `every_trigger`, `while_awaiting_acknowledgement` controls whether a new tri
 
 Cooldown, start availability, expiry, duration matching, and already-matching behaviour are available under Advanced options.
 
-A timed snooze after a trigger delivery repeats the alert without another event. Choose **Wait for next trigger** to re-arm it instead. Before the first delivery, a timed snooze silences trigger matches until that time. A trigger’s expiry ends new activations and outstanding timed snoozes. You can still dismiss a notification delivered before expiry.
+A timed snooze after a trigger delivery repeats the alert without another event. Choose **Wait for next trigger** to re-arm it instead. Before the first delivery, a timed snooze silences trigger matches until that time. Choose a time before the trigger expires. Reminders rejects a later snooze and keeps the alert available for dismissal. A trigger’s expiry ends new activations and outstanding timed snoozes. You can still dismiss a notification delivered before expiry.
 
 ## Triggered reminder actions
 

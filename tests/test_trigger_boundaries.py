@@ -61,7 +61,7 @@ async def test_trigger_snooze_cannot_leave_unreachable_scheduled_rows(env, opera
     await manager.async_fire_named_trigger("job", user_id="u1")
     delivered = await manager.async_get(task.id)
     await manager.async_snooze_occurrence(
-        task.id, delivered.current_occurrence_id, duration=5 * MIN
+        task.id, delivered.current_occurrence_id, duration=MIN
     )
     if operation == "rearm":
         await manager.async_wait_for_next_trigger(task.id)
@@ -362,7 +362,7 @@ async def test_expiry_stops_older_snooze_while_newer_delivery_awaits_dismissal(e
         trigger=NAMED,
         repeat_policy=EVERY,
         acknowledgement_policy=REQUIRED,
-        expires_at=START + 2 * MIN,
+        expires_at=START + 4 * MIN,
     )
     await manager.async_fire_named_trigger("job", user_id="u1")
     older = (await manager.async_get(task.id)).current_occurrence_id
@@ -370,6 +370,8 @@ async def test_expiry_stops_older_snooze_while_newer_delivery_awaits_dismissal(e
         task.id, repeat_policy=TriggerRepeatPolicy.REARM_AFTER_ACKNOWLEDGEMENT
     )
     await manager.async_snooze_occurrence(task.id, older, duration=3 * MIN)
+    # A shorter activation window can invalidate an existing valid snooze.
+    await manager.async_update(task.id, expires_at=START + 2 * MIN)
     await manager.async_fire_named_trigger("job", user_id="u1")
     current = await manager.async_get(task.id)
     assert current.status is ReminderStatus.AWAITING_ACKNOWLEDGEMENT
@@ -392,13 +394,15 @@ async def test_preexisting_expired_trigger_snooze_is_retired_at_startup(env):
         trigger=NAMED,
         repeat_policy=EVERY,
         acknowledgement_policy=REQUIRED,
-        expires_at=START + MIN,
+        expires_at=START + 5 * MIN,
     )
     await manager.async_fire_named_trigger("job", user_id="u1")
     row_id = (await manager.async_get(task.id)).current_occurrence_id
     await manager.async_snooze_occurrence(task.id, row_id, duration=4 * MIN)
-    # Older stores marked only the parent expired, leaving its snooze live.
-    manager._store.data["reminders"][task.id]["status"] = "expired"
+    # Older stores allowed an unreachable snooze, then expired only the parent.
+    stored = manager._store.data["reminders"][task.id]
+    stored["expires_at"] = (START + MIN).isoformat()
+    stored["status"] = "expired"
     manager._reminders, manager._users = deserialize_storage(manager._store.data)
     await env.tick(2 * MIN)
     current = await manager.async_get(task.id)
@@ -406,3 +410,27 @@ async def test_preexisting_expired_trigger_snooze_is_retired_at_startup(env):
     assert current.occurrence_history[-1].status is OccurrenceStatus.EXPIRED
     assert current.due is current.snoozed_until is manager.scheduled_for is None
     assert len(env.dispatcher.calls) == 1
+
+
+async def test_stale_mobile_snooze_preserves_dismissal_at_trigger_expiry(env):
+    m = env.manager
+    task = await m.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=EVERY,
+        expires_at=START + 12 * MIN,
+        acknowledgement_policy=REQUIRED,
+    )
+    await m.async_fire_named_trigger("job", user_id="u1")
+    sent = env.dispatcher.calls[0][0]
+    actions = [item["action"] for item in sent.notification_actions]
+    assert [action.rsplit(":", 1)[-1] for action in actions] == ["DISMISS", "SNOOZE_10"]
+    original = await m.async_get(task.id)
+    env.clock.now += 2 * MIN
+    await m._async_handle_mobile_action(actions[-1])
+    assert await m.async_get(task.id) == original
+    await m._async_handle_mobile_action(actions[0])
+    assert (await m.async_get(task.id)).occurrence_history[
+        0
+    ].status is OccurrenceStatus.ACKNOWLEDGED

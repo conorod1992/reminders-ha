@@ -7,7 +7,7 @@ import pytest
 
 from custom_components.reminders.interop_manager import InteropReminderManager
 from custom_components.reminders.manager import ReminderValidationError
-from custom_components.reminders.models import DeliveryPolicy
+from custom_components.reminders.models import DeliveryPolicy, ReminderStatus
 from tests.conftest import FakeDispatcher
 from tests.test_scheduler_reliability import DAY, MIN, REQUIRED, START, daily
 from tests.test_scheduler_reliability import env as env
@@ -144,3 +144,33 @@ async def test_concurrent_partial_policy_cannot_overwrite_new_destinations(
     with pytest.raises(ReminderValidationError, match="changed"):
         await m.async_set_user_preferences("u1", history_retention_days=1)
     assert (await m.async_get_user_preferences("u1")).default_delivery_policy == second
+
+
+@pytest.mark.parametrize("failed", [True, False])
+async def test_one_time_card_can_retry_or_snooze_after_history_aged_out(env, failed):
+    """Retry now uses the retained card even when its old row has been pruned."""
+    m = env.manager
+    env.dispatcher.succeeds = not failed
+    task = await m.async_create(user_id="u1", title="Parcel", due=START)
+    await m.async_unload()
+    env.clock.now += 100 * DAY
+    dispatcher = FakeDispatcher()
+    restored = InteropReminderManager(m._hass, m._store, dispatcher)
+    await restored.async_load()
+    try:
+        retained = await restored.async_get(task.id)
+        assert not retained.occurrence_history
+        assert retained.status is (
+            ReminderStatus.FAILED if failed else ReminderStatus.DELIVERED
+        )
+        assert not dispatcher.calls
+        await restored.async_snooze(task.id, due=env.clock.now)
+        assert len(dispatcher.calls) == 1
+        updated = await restored.async_get(task.id)
+        assert updated.status is ReminderStatus.DELIVERED
+        assert updated.scheduled_due == START
+        assert updated.current_occurrence_id != task.current_occurrence_id
+        assert len(updated.occurrence_history) == 1
+        assert restored.scheduled_for is None
+    finally:
+        await restored.async_unload()

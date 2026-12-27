@@ -1319,7 +1319,13 @@ class ReminderManager:
                 raise ReminderValidationError("Reminder changed before snoozing")
             occurrence = _find_occurrence(current, current.current_occurrence_id)
             if occurrence is None:
-                if current.status is not ReminderStatus.PENDING:
+                # The history limit may have removed the old row. A retained
+                # one-time card can still request a fresh retry or snooze.
+                if current.status is not ReminderStatus.PENDING and not (
+                    current.recurrence is None
+                    and current.status
+                    in {ReminderStatus.FAILED, ReminderStatus.DELIVERED}
+                ):
                     raise ReminderValidationError(
                         "Reminder has no occurrence to snooze"
                     )
@@ -1496,6 +1502,14 @@ class ReminderManager:
                 current.paused or current.status is ReminderStatus.DELIVERING
             ):
                 return None
+            if (
+                current.activation_type is ActivationType.TRIGGER
+                and current.expires_at is not None
+                and new_due >= current.expires_at
+            ):
+                raise ReminderValidationError(
+                    "Choose a snooze time before this triggered reminder expires"
+                )
             history = list(current.occurrence_history)
             if target.id != current.current_occurrence_id:
                 retry = target.updated(
@@ -3210,11 +3224,7 @@ class ReminderManager:
         delivery_reminder = claimed.updated(
             current_occurrence_id=occurrence_id,
             notification_actions=_notification_actions(
-                claimed_item.notification_action_token,
-                ack_required,
-                claimed.allow_manual_completion,
-                claimed.external_actions,
-                item.external_action_id,
+                claimed, claimed_item, ack_required
             ),
         )
         with self._track_delivery():
@@ -3296,13 +3306,7 @@ class ReminderManager:
 
         delivery_reminder = reminder.updated(
             current_occurrence_id=occurrence_id,
-            notification_actions=_notification_actions(
-                item.notification_action_token,
-                True,
-                reminder.allow_manual_completion,
-                reminder.external_actions,
-                item.external_action_id,
-            ),
+            notification_actions=_notification_actions(reminder, item, True),
         )
         with self._track_delivery():
             result = await self._async_dispatch_filtered(
@@ -3409,11 +3413,7 @@ class ReminderManager:
                     return
                 delivery_reminder = claimed.updated(
                     notification_actions=_notification_actions(
-                        occurrence.notification_action_token,
-                        ack_required,
-                        claimed.allow_manual_completion,
-                        claimed.external_actions,
-                        occurrence.external_action_id,
+                        claimed, occurrence, ack_required
                     )
                 )
         except Exception, asyncio.CancelledError:
@@ -4860,21 +4860,18 @@ def _new_occurrence(
 
 
 def _notification_actions(
-    token: str | None,
-    acknowledgement_required: bool,
-    allow_manual_completion: bool = False,
-    external_actions: tuple[dict[str, str], ...] = (),
-    selected_external_action_id: str | None = None,
+    reminder: Reminder, occurrence: Occurrence, acknowledgement_required: bool
 ) -> tuple[dict[str, str], ...]:
+    token = occurrence.notification_action_token
     if not token:
         return ()
     actions: list[dict[str, str]] = []
-    if allow_manual_completion:
+    if reminder.allow_manual_completion:
         actions.append(
             {"action": f"{MOBILE_ACTION_PREFIX}{token}:DONE", "title": "Done"}
         )
-    for item in external_actions:
-        if item["id"] == selected_external_action_id:
+    for item in reminder.external_actions:
+        if item["id"] == occurrence.external_action_id:
             continue
         actions.append(
             {
@@ -4886,18 +4883,20 @@ def _notification_actions(
         actions.append(
             {"action": f"{MOBILE_ACTION_PREFIX}{token}:DISMISS", "title": "Dismiss"}
         )
-    actions.extend(
-        (
+    now = dt_util.utcnow()
+    for minutes, label in ((10, "Snooze 10 minutes"), (60, "Snooze 1 hour")):
+        if (
+            reminder.activation_type is ActivationType.TRIGGER
+            and reminder.expires_at is not None
+            and now + timedelta(minutes=minutes) >= reminder.expires_at
+        ):
+            continue
+        actions.append(
             {
-                "action": f"{MOBILE_ACTION_PREFIX}{token}:SNOOZE_10",
-                "title": "Snooze 10 minutes",
-            },
-            {
-                "action": f"{MOBILE_ACTION_PREFIX}{token}:SNOOZE_60",
-                "title": "Snooze 1 hour",
-            },
+                "action": f"{MOBILE_ACTION_PREFIX}{token}:SNOOZE_{minutes}",
+                "title": label,
+            }
         )
-    )
     return tuple(actions)
 
 

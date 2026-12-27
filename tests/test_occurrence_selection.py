@@ -404,3 +404,36 @@ async def test_native_final_listener_survives_reload_then_detaches(
         assert len(env.dispatcher.calls) == 2
     finally:
         await restored.async_unload()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize("offset", [0, 1])
+async def test_unreachable_trigger_snooze_preserves_the_delivered_alert(
+    env, explicit, offset
+):
+    """The expiry boundary is exclusive. Never confirm a retry that cannot run."""
+    m = env.manager
+    task = await m.async_create_triggered(
+        user_id="u1",
+        title="Parcel",
+        trigger=NAMED,
+        repeat_policy=EVERY,
+        expires_at=START + 10 * MIN,
+        acknowledgement_policy=REQUIRED,
+    )
+    await m.async_fire_named_trigger("job", user_id="u1")
+    original = await m.async_get(task.id)
+    with pytest.raises(ReminderValidationError, match="expir"):
+        await m.async_snooze(
+            task.id,
+            occurrence_id=original.current_occurrence_id if explicit else None,
+            **(
+                {"due": START + (10 + offset) * MIN}
+                if explicit
+                else {"duration": (10 + offset) * MIN}
+            ),
+        )
+    assert (await m.async_get(task.id)) == original
+    await env.tick(10 * MIN)
+    await m.async_acknowledge(task.id, occurrence_id=original.current_occurrence_id)
+    assert len(env.dispatcher.calls) == 1
