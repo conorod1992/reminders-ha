@@ -15,6 +15,7 @@ from homeassistant.util.file import WriteError
 
 from custom_components.reminders import history_storage
 from custom_components.reminders.const import STORAGE_KEY, STORAGE_VERSION
+from custom_components.reminders.manager import ReminderManager
 from custom_components.reminders.models import Occurrence, Reminder
 from custom_components.reminders.models import OccurrenceStatus as Status
 from custom_components.reminders.storage import (
@@ -23,6 +24,7 @@ from custom_components.reminders.storage import (
     empty_storage,
     serialize_storage,
 )
+from tests.conftest import FakeDispatcher
 from tests.test_cooldown_storage_coalescing import disk_store as disk_store
 
 
@@ -244,3 +246,69 @@ async def test_delayed_counter_flush_reuses_split_history(disk_store, monkeypatc
     await disk_store.async_flush()
     writer.assert_not_called()
     assert await reopen(disk_store) == changed
+
+
+async def test_failed_first_archive_is_collected_after_next_commit(
+    disk_store, monkeypatch
+):
+    """Staging a first archive and failing its primary write must be recoverable."""
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            DurableStore, "_async_write_data", AsyncMock(side_effect=WriteError("full"))
+        )
+        with pytest.raises(WriteError):
+            await disk_store.async_save(serialize_storage({"r": series()}, {}))
+    assert list(disk_store._history.path.glob("*.json"))
+    await disk_store.async_save(empty_storage())
+    assert not list(disk_store._history.path.glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("history_retention_days", 1_000_000_000),
+        ("history_retention_days", 0),
+        ("history_max_occurrences", -1),
+        ("history_retention_days", True),
+        ("history_retention_days", 1.5),
+    ],
+)
+async def test_invalid_retention_does_not_prune_or_block_startup(
+    disk_store, monkeypatch, field, value
+):
+    """Retain history even beyond the default limit while preferences are damaged."""
+    monkeypatch.setattr(
+        "custom_components.reminders.manager.async_track_point_in_utc_time",
+        lambda *args: lambda: None,
+    )
+    reminder = series()
+    first, *_, last = reminder.occurrence_history
+    old = first.due - timedelta(days=180)
+    history = (first.updated(due=old, scheduled_due=old), last)
+    raw = serialize_storage({"r": reminder.updated(occurrence_history=history)}, {})
+    raw["users"]["u1"] = {field: value}
+    await disk_store.async_save(raw)
+    for title in ("First", "Second"):
+        store = ReminderStore(disk_store.hass)
+        m = ReminderManager(disk_store.hass, store, FakeDispatcher())
+        await m.async_load()
+        try:
+            assert (await m.async_get("r")).occurrence_history == history
+            await m.async_update("r", title=title)
+        finally:
+            await m.async_unload()
+    doc = await reopen(disk_store)
+    assert doc["quarantine"] == [{"users": raw["users"], "reminders": {}}]
+    assert doc["reminders"]["r"]["occurrence_history"] == [
+        item.to_dict() for item in history
+    ]
+
+    restored = ReminderManager(
+        disk_store.hass, ReminderStore(disk_store.hass), FakeDispatcher()
+    )
+    await restored.async_load()
+    try:
+        await restored.async_set_user_preferences("u1", history_retention_days=90)
+        assert (await restored.async_get("r")).occurrence_history == (last,)
+    finally:
+        await restored.async_unload()

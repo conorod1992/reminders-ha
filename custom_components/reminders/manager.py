@@ -159,9 +159,7 @@ class ReminderManager:
             now = dt_util.utcnow()
             self._next_history_cleanup = now + timedelta(days=1)
             retained = {
-                key: prune_history(
-                    value, self._users.get(value.user_id, UserPreferences()), now
-                )
+                key: self._prune_history(value, self._users, now)
                 for key, value in self._reminders.items()
             }
             if any(
@@ -3833,6 +3831,19 @@ class ReminderManager:
         """Retained for backwards compatibility with older test doubles."""
         self._store.async_delay_save(self._snapshot, SAVE_DELAY)
 
+    def _prune_history(
+        self, reminder: Reminder, users: dict[str, UserPreferences], now: datetime
+    ) -> Reminder:
+        """Never delete records based on guessed limits after a preferences error."""
+        prefs = users.get(reminder.user_id)
+        if (
+            prefs is None
+            and isinstance(self._store, ReminderStore)
+            and self._store.preferences_quarantined(reminder.user_id)
+        ):
+            return reminder
+        return prune_history(reminder, prefs or UserPreferences(), now)
+
     async def _async_persist_state(
         self,
         reminders: dict[str, Reminder],
@@ -3846,7 +3857,7 @@ class ReminderManager:
             self._next_history_cleanup is None or now >= self._next_history_cleanup
         )
         reminder_copy = {
-            key: prune_history(value, users.get(value.user_id, UserPreferences()), now)
+            key: self._prune_history(value, users, now)
             if maintenance_due
             or value is not self._reminders.get(key)
             or users.get(value.user_id) != self._users.get(value.user_id)
@@ -4553,20 +4564,10 @@ def _validate_policy(policy: DeliveryPolicy | None) -> None:
 
 
 def _validate_preferences(preferences: UserPreferences) -> None:
-    if (
-        preferences.quiet_hours_enabled
-        and preferences.quiet_hours_hold
-        and preferences.quiet_hours_start == preferences.quiet_hours_end
-    ):
-        raise ReminderValidationError(
-            "Holding delivery needs a quiet-hours end time different from its start"
-        )
-    if not 1 <= preferences.history_retention_days <= 3650:
-        raise ReminderValidationError(
-            "History retention must be between 1 and 3650 days"
-        )
-    if not 10 <= preferences.history_max_occurrences <= 5000:
-        raise ReminderValidationError("History limit must be between 10 and 5000")
+    try:
+        preferences.validate_limits()
+    except ValueError as err:
+        raise ReminderValidationError(str(err)) from err
     unknown = (
         set(preferences.quiet_hours_channels)
         | set(preferences.quiet_hours_fallback_channels)

@@ -211,6 +211,15 @@ class ReminderStore(DurableStore[StoredData]):
             bool(self._quarantine),
         )
 
+    def preferences_quarantined(self, user_id: str) -> bool:
+        """Check whether missing preferences could be awaiting recovery."""
+        return any(
+            isinstance(group, dict)
+            and isinstance(group.get("users"), dict)
+            and user_id in group["users"]
+            for group in self._quarantine
+        )
+
     async def async_save(self, data: StoredData) -> None:
         """Persist state, debouncing diagnostic-only cooldown counter changes."""
         if self._quarantine:
@@ -243,8 +252,8 @@ class ReminderStore(DurableStore[StoredData]):
                 physical["history_files"] = refs
             await super()._async_write_data({**data, "data": physical})
         except Exception:
-            if previous:
-                self._history.scan_due = True
+            # Even the first failed save can leave newly staged files behind.
+            self._history.scan_due = True
             raise
         self._history.committed = staged
         # No failure after the atomic replacement may roll back runtime state.

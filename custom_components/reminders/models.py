@@ -224,7 +224,12 @@ class UserPreferences:
     def from_dict(cls, data: dict[str, Any]) -> Self:
         """Deserialize preferences with conservative legacy defaults."""
         policy = data.get("default_delivery_policy", {})
-        return cls(
+        for key in ("history_retention_days", "history_max_occurrences"):
+            if key in data and (
+                isinstance(data[key], bool) or not isinstance(data[key], int | str)
+            ):
+                raise ValueError("History limits must be integers")
+        preferences = cls(
             default_delivery_policy=DeliveryPolicy.from_dict(policy),
             require_acknowledgement=bool(data.get("require_acknowledgement", False)),
             configured=bool(data.get("configured", bool(data))),
@@ -245,6 +250,24 @@ class UserPreferences:
                 )
             ),
         )
+
+        preferences.validate_limits()
+        return preferences
+
+    def validate_limits(self) -> None:
+        """Check values used for automatic deletion and scheduled releases."""
+        if (
+            self.quiet_hours_enabled
+            and self.quiet_hours_hold
+            and self.quiet_hours_start == self.quiet_hours_end
+        ):
+            raise ValueError(
+                "Holding delivery needs a quiet-hours end time different from its start"
+            )
+        if not 1 <= self.history_retention_days <= 3650:
+            raise ValueError("History retention must be between 1 and 3650 days")
+        if not 10 <= self.history_max_occurrences <= 5000:
+            raise ValueError("History limit must be between 10 and 5000")
 
 
 @dataclass(frozen=True, slots=True)
