@@ -366,7 +366,7 @@ Repeating reminders stay tied to the date and time you originally choose.
 
 Snoozing a reminder or receiving it late does not gradually shift future occurrences.
 
-After delivery, **Snooze** repeats the notification you just received and keeps the next scheduled date. When several alerts are waiting, use the buttons beside a specific date or supply its `occurrence_id` to `reminders.snooze` or `reminders.complete`. **Done now** explicitly selects the upcoming task.
+After delivery, **Snooze** repeats the notification you just received and keeps the next scheduled date. This also applies when a late retry arrives after a newer scheduled date. When several alerts are waiting, use the buttons beside a specific date or supply its `occurrence_id` to `reminders.snooze` or `reminders.complete`. **Done now** explicitly selects the upcoming task.
 
 Use **Restore original time** to undo a snooze on the current scheduled reminder. If that time has passed, the normal overdue rules apply. To do the same with `reminders.update`, set `restore_schedule: true` without other schedule fields. Sending the same schedule again still preserves a snooze.
 

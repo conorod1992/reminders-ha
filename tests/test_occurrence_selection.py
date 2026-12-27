@@ -342,6 +342,48 @@ async def test_last_passive_series_delivery_keeps_only_its_completion_window(env
     assert m.scheduled_for is None
 
 
+@pytest.mark.parametrize("count", [None, 2])
+async def test_snooze_follows_actual_delivery_across_series_dates(env, count):
+    """Retry the alert just heard, even when it belongs to an earlier date."""
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Dose", recurrence=daily(count)
+    )
+    await env.tick(MIN)
+    await m.async_snooze(task.id, duration=DAY + 10 * MIN)
+    await env.tick(DAY + MIN)
+    await env.tick(DAY + 11 * MIN)
+    before = await m.async_get(task.id)
+    updated = await m.async_snooze(task.id, duration=5 * MIN)
+    first, second = updated.occurrence_history[:2]
+    assert first.snoozed and first.status is OccurrenceStatus.SCHEDULED
+    assert first.due == START + DAY + 16 * MIN
+    assert second == before.occurrence_history[1]
+    assert updated.current_occurrence_id == before.current_occurrence_id
+    with pytest.raises(ReminderValidationError, match="already snoozed"):
+        await m.async_snooze(task.id, duration=10 * MIN)
+    assert await m.async_get(task.id) == updated
+    await env.tick(DAY + 16 * MIN)
+    again = await m.async_get(task.id)
+    assert again.occurrence_history[0].status is OccurrenceStatus.DELIVERED
+    assert again.occurrence_history[1] == second
+
+
+async def test_late_retry_can_be_snoozed_while_newer_date_is_sleeping(env):
+    m = env.manager
+    task = await m.async_create_recurring(
+        user_id="u1", title="Dose", recurrence=daily()
+    )
+    await env.tick(MIN)
+    await m.async_snooze(task.id, duration=DAY + 10 * MIN)
+    await env.tick(DAY + MIN)
+    before = await m.async_snooze(task.id, duration=30 * MIN)
+    await env.tick(DAY + 11 * MIN)
+    after = await m.async_snooze(task.id, duration=5 * MIN)
+    assert after.occurrence_history[0].due == START + DAY + 16 * MIN
+    assert after.occurrence_history[1] == before.occurrence_history[1]
+
+
 async def test_completion_tracks_actual_snooze_delivery_after_another_date(env):
     """A late retry can be the most recent send even after a newer scheduled date."""
     m = env.manager

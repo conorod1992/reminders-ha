@@ -4984,27 +4984,34 @@ def _snooze_target(reminder: Reminder) -> Occurrence | None:
     if awaiting:
         return awaiting[0]
     active = _find_occurrence(reminder, reminder.current_occurrence_id)
-    if active and active.status is OccurrenceStatus.DELIVERED:
-        return active
-    if (
-        reminder.recurrence
-        and active
-        and active.status is OccurrenceStatus.SCHEDULED
-        and not active.snoozed
-        and reminder.last_occurrence_due is not None
-    ):
-        previous = next(
-            (
-                item
-                for item in reversed(reminder.occurrence_history)
-                if item.scheduled_due == reminder.last_occurrence_due
-            ),
-            None,
+    if not reminder.recurrence:
+        if active and active.status is OccurrenceStatus.DELIVERED:
+            return active
+        return None
+
+    # The latest send can be a retry from an earlier date. Snoozing it
+    # clears delivered_at, so a second request must not pick another date.
+    latest = reminder.latest_passive_delivery
+    for item in reminder.occurrence_history:
+        if not _historical_snooze(reminder, item):
+            continue
+        if latest and latest.delivered_at and item.snoozed_at:
+            if latest.delivered_at > item.snoozed_at:
+                continue
+        elif item.scheduled_due != reminder.last_occurrence_due:
+            continue
+        raise ReminderValidationError("This occurrence is already snoozed")
+    if latest and (
+        latest.redelivery_count > 0
+        or latest is active
+        or (
+            latest.scheduled_due == reminder.last_occurrence_due
+            and active
+            and active.status is OccurrenceStatus.SCHEDULED
+            and not active.snoozed
         )
-        if previous and previous.status is OccurrenceStatus.DELIVERED:
-            return previous
-        if previous and _historical_snooze(reminder, previous):
-            raise ReminderValidationError("This occurrence is already snoozed")
+    ):
+        return latest
     return None
 
 
